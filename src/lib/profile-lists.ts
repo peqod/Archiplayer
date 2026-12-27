@@ -8,6 +8,8 @@ import type {
   FavouriteTrack,
   ShowStat,
 } from "$lib/api";
+// With its extension, so the node tests can load this module directly.
+import { isOwnRow } from "./track-playback.ts";
 
 /**
  * The profile page shows one row per entity. Listening stats and favourites arrive as
@@ -62,6 +64,8 @@ export interface TrackRowData {
   manualEndSec: number | null;
   /** Recording length from MusicBrainz, if looked up and matched. */
   lengthSec: number | null;
+  /** The listener's own row (a saved moment), which they can name. */
+  own: boolean;
   addedAt: number;
   label: string;
   search: string;
@@ -192,6 +196,9 @@ export function mergeEpisodes(
   return [...byId.values()];
 }
 
+/** Sort and search text of a moment without a name; `songLabel` is what the row shows. */
+const UNNAMED = "saved moment";
+
 export function toTrackRows(favs: FavouriteTrack[]): TrackRowData[] {
   return favs.map((f) => ({
     id: f.track.id,
@@ -206,9 +213,10 @@ export function toTrackRows(favs: FavouriteTrack[]): TrackRowData[] {
     manualStartSec: f.track.manual_start_sec ?? null,
     manualEndSec: f.track.manual_end_sec ?? null,
     lengthSec: f.track.length_sec ?? null,
+    own: isOwnRow(f.track),
     addedAt: f.added_at,
-    label: text(f.track.artist, f.track.title),
-    search: text(f.track.artist, f.track.title, f.show_name, f.air_date),
+    label: text(f.track.artist, f.track.title) || UNNAMED,
+    search: text(f.track.artist, f.track.title, isOwnRow(f.track) ? UNNAMED : null, f.show_name, f.air_date),
   }));
 }
 
@@ -273,7 +281,8 @@ export function groupTracks(rows: TrackRowData[], by: GroupBy): TrackGroup[] {
   if (by === "none") return [{ key: "", label: "", items: rows }];
   const groups = new Map<string, TrackGroup>();
   for (const row of rows) {
-    const label = by === "show" ? row.showName : (row.artist ?? "Unknown artist");
+    const label =
+      by === "show" ? row.showName : (row.artist ?? (row.own ? "Saved moments" : "Unknown artist"));
     const key = label.toLowerCase();
     const group = groups.get(key);
     if (group) group.items.push(row);

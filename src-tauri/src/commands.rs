@@ -352,8 +352,7 @@ pub async fn get_playlist(
                             }
                         }
                         if known || meta.show_name.is_some() {
-                            db.set_episode_show(episode_id, real_show)
-                                .map_err(db_err)?;
+                            db.set_episode_show(episode_id, real_show).map_err(db_err)?;
                         }
                     }
                 }
@@ -816,6 +815,25 @@ pub async fn resolve_audio(
     })
 }
 
+#[derive(Serialize)]
+pub struct EpisodeRef {
+    pub episode: Episode,
+    pub show_name: String,
+}
+
+/// One cached episode, straight from the library. Playing a known episode must not wait
+/// for `get_show`, which can walk a show's whole archive on the network first.
+#[tauri::command]
+pub fn get_episode(episode_id: i64, state: State<'_, AppState>) -> CmdResult<EpisodeRef> {
+    let db = state.db()?;
+    let episode = db.get_episode(episode_id).map_err(db_err)?;
+    let show_name = db
+        .show_name(&episode.show_id)
+        .map_err(db_err)?
+        .unwrap_or_default();
+    Ok(EpisodeRef { episode, show_name })
+}
+
 /// Return the episode's archive pre-roll offset, fetching the AccuPlayer page to
 /// backfill it once for episodes resolved/downloaded before the offset was tracked.
 /// Falls back to 0 when it can't be determined (no archive id, or a failed fetch).
@@ -853,6 +871,55 @@ pub fn toggle_favourite(
         return Err(format!("bad favourite kind: {kind}"));
     }
     state.db()?.toggle_favourite(&kind, &ref_id).map_err(db_err)
+}
+
+/// Save the position `start_sec` (show-relative) of an episode as a favourite. For
+/// broadcasts whose playlist is missing or names no song at that point.
+#[tauri::command]
+pub fn save_moment(
+    episode_id: i64,
+    start_sec: i64,
+    state: State<'_, AppState>,
+) -> CmdResult<Track> {
+    if start_sec < 0 {
+        return Err("a moment must not be before the start".into());
+    }
+    let db = state.db()?;
+    let id = db.save_moment(episode_id, start_sec).map_err(db_err)?;
+    db.get_track(id).map_err(db_err)
+}
+
+/// Longest name kept for a moment, the same caps the playlist parser applies.
+const MOMENT_ARTIST_CHARS: usize = 160;
+const MOMENT_TITLE_CHARS: usize = 300;
+
+fn moment_text(raw: &str, max_chars: usize) -> Option<String> {
+    let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text: String = text.chars().take(max_chars).collect();
+    let text = text.trim_end().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Name a saved moment. Empty text clears that side.
+#[tauri::command]
+pub fn name_moment(
+    track_id: i64,
+    artist: String,
+    title: String,
+    state: State<'_, AppState>,
+) -> CmdResult<Track> {
+    let db = state.db()?;
+    let named = db
+        .name_moment(
+            track_id,
+            moment_text(&artist, MOMENT_ARTIST_CHARS).as_deref(),
+            moment_text(&title, MOMENT_TITLE_CHARS).as_deref(),
+        )
+        .map_err(db_err)?;
+    if !named {
+        return Err("only a saved moment can be renamed".into());
+    }
+    db.get_track(track_id).map_err(db_err)
 }
 
 #[derive(Serialize)]
@@ -893,6 +960,13 @@ pub struct Favourites {
 pub fn list_favourites(state: State<'_, AppState>) -> CmdResult<Favourites> {
     let db = state.db()?;
     let all_shows = db.list_shows().map_err(db_err)?;
+    // The catalog leaves out the synthetic live stations, but a favourite can sit on one.
+    let show_name_of = |id: &str| -> String {
+        match all_shows.iter().find(|s| s.id == id) {
+            Some(show) => show.name.clone(),
+            None => db.show_name(id).ok().flatten().unwrap_or_default(),
+        }
+    };
 
     let mut shows = Vec::new();
     let mut episodes = Vec::new();
@@ -921,11 +995,7 @@ pub fn list_favourites(state: State<'_, AppState>) -> CmdResult<Favourites> {
             "episode" => {
                 if let Ok(id) = ref_id.parse::<i64>() {
                     if let Ok(episode) = db.get_episode(id) {
-                        let show_name = all_shows
-                            .iter()
-                            .find(|s| s.id == episode.show_id)
-                            .map(|s| s.name.clone())
-                            .unwrap_or_default();
+                        let show_name = show_name_of(&episode.show_id);
                         episodes.push(FavouriteEpisode {
                             episode,
                             show_name,
@@ -972,11 +1042,7 @@ pub fn list_favourites(state: State<'_, AppState>) -> CmdResult<Favourites> {
                         let Ok(episode) = db.get_episode(track.episode_id) else {
                             continue;
                         };
-                        let show_name = all_shows
-                            .iter()
-                            .find(|s| s.id == show_id)
-                            .map(|s| s.name.clone())
-                            .unwrap_or_default();
+                        let show_name = show_name_of(&show_id);
                         tracks.push(FavouriteTrack {
                             track,
                             episode,
@@ -1159,7 +1225,9 @@ fn song_key(artist: Option<&str>, title: Option<&str>) -> Option<(String, String
     if title.is_empty() {
         return None;
     }
-    let artist = artist.map(crate::musicbrainz::normalize).unwrap_or_default();
+    let artist = artist
+        .map(crate::musicbrainz::normalize)
+        .unwrap_or_default();
     Some((artist, title))
 }
 
@@ -1196,7 +1264,9 @@ async fn archived_match(
     }
     let has_audio = state.db().ok()?.get_episode(episode_id).ok()?.has_audio;
     if !scraped || !has_audio || found.is_none() {
-        get_playlist(episode_id, scraped, state.clone()).await.ok()?;
+        get_playlist(episode_id, scraped, state.clone())
+            .await
+            .ok()?;
     }
     let has_audio = state.db().ok()?.get_episode(episode_id).ok()?.has_audio;
     if !has_audio {
@@ -1256,7 +1326,7 @@ async fn find_archived_song(
             .ok()?
             .real_episodes_on(date, fav.episode_id)
             .ok()?;
-        for (episode_id, _) in candidates {
+        for episode_id in candidates {
             if let Some(id) = archived_match(state, episode_id, key, false).await {
                 return Some(id);
             }
@@ -1414,7 +1484,7 @@ pub fn record_listen(
     episode_id: i64,
     seconds: i64,
     completed: bool,
-    position: i64,
+    position: Option<i64>,
     duration: i64,
     state: State<'_, AppState>,
 ) -> CmdResult<()> {
@@ -1658,7 +1728,6 @@ pub struct DownloadRow {
     pub show_name: Option<String>,
     pub air_date: Option<String>,
     pub title: Option<String>,
-    pub has_audio: bool,
 }
 
 #[tauri::command]
@@ -1668,7 +1737,7 @@ pub fn list_downloads(state: State<'_, AppState>) -> CmdResult<Vec<DownloadRow>>
         .conn
         .prepare(
             "SELECT d.episode_id, d.path, d.bytes, d.total, d.status,
-                    e.show_id, s.name, e.air_date, e.title, COALESCE(e.has_audio, 0)
+                    e.show_id, s.name, e.air_date, e.title
              FROM downloads d
              LEFT JOIN episodes e ON e.id = d.episode_id
              LEFT JOIN shows s ON s.id = e.show_id
@@ -1689,7 +1758,6 @@ pub fn list_downloads(state: State<'_, AppState>) -> CmdResult<Vec<DownloadRow>>
                 show_name: r.get(6)?,
                 air_date: r.get(7)?,
                 title: r.get(8)?,
-                has_audio: r.get::<_, i64>(9)? != 0,
             })
         })
         .map_err(db_err)?
@@ -1715,7 +1783,7 @@ pub fn delete_download(episode_id: i64, state: State<'_, AppState>) -> CmdResult
 }
 
 fn ts_to_iso(ts: i64) -> String {
-    // Days-based civil-from-epoch conversion (UTC), avoids a chrono dependency.
+    // Days-based civil-from-epoch conversion (UTC).
     let days = ts.div_euclid(86400);
     let secs = ts.rem_euclid(86400);
     let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
@@ -1730,6 +1798,16 @@ fn ts_to_iso(ts: i64) -> String {
     let mo = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if mo <= 2 { y + 1 } else { y };
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02}")
+}
+
+/// "m:ss" or "h:mm:ss", what the app shows for a position.
+fn clock(seconds: i64) -> String {
+    let (h, m, s) = (seconds / 3600, (seconds % 3600) / 60, seconds % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
 }
 
 fn neutralize_csv_cell(value: &str) -> Cow<'_, str> {
@@ -1844,14 +1922,26 @@ pub fn export_csv(kind: String, dest: String, state: State<'_, AppState>) -> Cmd
                             }
                         }
                         _ => {
-                            let r: Result<(Option<String>, Option<String>, String), _> =
-                                db.conn.query_row(
-                                    "SELECT t.artist, t.title, s.name FROM tracks t JOIN episodes e ON e.id=t.episode_id JOIN shows s ON s.id=e.show_id WHERE t.id=?1",
-                                    [&ref_id],
-                                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                                );
+                            type SongExport = (Option<String>, Option<String>, String, Option<i64>);
+                            let r: Result<SongExport, _> = db.conn.query_row(
+                                "SELECT t.artist, t.title, s.name,
+                                        CASE WHEN t.source_id LIKE 'user:%'
+                                             THEN COALESCE(te.manual_start_sec, t.start_sec) END
+                                 FROM tracks t JOIN episodes e ON e.id=t.episode_id
+                                 JOIN shows s ON s.id=e.show_id
+                                 LEFT JOIN track_ends te ON te.track_id=t.id
+                                 WHERE t.id=?1",
+                                [&ref_id],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                            );
                             match r {
-                                Ok((a, t, s)) => (t.unwrap_or_default(), a.unwrap_or_default(), s),
+                                // An unnamed moment is known by its position.
+                                Ok((None, None, s, Some(at))) => {
+                                    (format!("Moment at {}", clock(at)), String::new(), s)
+                                }
+                                Ok((a, t, s, _)) => {
+                                    (t.unwrap_or_default(), a.unwrap_or_default(), s)
+                                }
                                 Err(_) => (ref_id.clone(), String::new(), String::new()),
                             }
                         }
@@ -1964,9 +2054,27 @@ pub fn export_csv(kind: String, dest: String, state: State<'_, AppState>) -> Cmd
 #[cfg(test)]
 mod tests {
     use super::{
-        broadcast_duration_for_tracks, cache_is_stale, nearby_dates, neutralize_csv_cell,
-        schedule_day_matches, song_key, write_csv_record,
+        broadcast_duration_for_tracks, cache_is_stale, clock, moment_text, nearby_dates,
+        neutralize_csv_cell, schedule_day_matches, song_key, write_csv_record,
     };
+
+    #[test]
+    fn moment_names_and_times_read_cleanly() {
+        assert_eq!(
+            moment_text("  Bob \n  Fass ", 160).as_deref(),
+            Some("Bob Fass")
+        );
+        assert_eq!(moment_text(" \t ", 160), None);
+        assert_eq!(
+            moment_text(&"\u{e9}".repeat(400), 300)
+                .unwrap()
+                .chars()
+                .count(),
+            300
+        );
+        assert_eq!(clock(65), "1:05");
+        assert_eq!(clock(3_725), "1:02:05");
+    }
 
     #[test]
     fn live_relink_helpers() {

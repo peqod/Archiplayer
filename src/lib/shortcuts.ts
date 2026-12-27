@@ -35,7 +35,7 @@ export const ACTIONS: readonly ActionDef[] = [
   { id: "prev-episode", label: "Previous episode" },
   { id: "next-episode", label: "Next episode" },
   { id: "mute", label: "Mute" },
-  { id: "fav-song", label: "Star this song" },
+  { id: "fav-song", label: "Star this song or moment" },
   { id: "mark-end", label: "Mark song end" },
   { id: "edit-range", label: "Edit song range" },
   { id: "save-show", label: "Save this episode" },
@@ -197,7 +197,7 @@ function join(mods: Modifier[], key: string): string {
 }
 
 /** Parse an accelerator into its parts, or null if it is not one we can honour. */
-export function parseAccel(accel: string | null | undefined): Accel | null {
+function parseAccel(accel: string | null | undefined): Accel | null {
   if (typeof accel !== "string") return null;
   const parts = accel.split("+").map((p) => p.trim()).filter((p) => p.length > 0);
   if (!parts.length) return null;

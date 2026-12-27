@@ -58,7 +58,7 @@ Select **I'm feeling lucky today** in the empty player (or press `R`). The app p
 ### What you can play
 
 - **An episode**: select the play button of the episode.
-- **One song**: select the play button of a song in a playlist. Playback starts at the song's time in the playlist. This is possible only when the playlist has times.
+- **One song**: select the play button of a song in a playlist. Playback starts at the song's time in the playlist. This is possible when the playlist has times, or when you starred the song while its episode played.
 - **A list of favourite songs**: see [Favourites](#4-favourites-and-saved-items).
 - **Live**: select a live stream to hear WFMU now.
 
@@ -76,7 +76,7 @@ When a favourite song plays, two more buttons show next to the song name: the **
 
 - Click the bar to go to that position.
 - Press and drag to move with high precision. A magnifier shows the area below the pointer.
-- Small marks on the bar show where the songs of the playlist start.
+- Small marks on the bar show where the songs of the playlist start, and where your saved moments are.
 
 ### Resume
 
@@ -92,15 +92,26 @@ When you play a list (episodes or favourite songs), the app plays the items one 
 
 ## 4. Favourites and saved items
 
-You can keep three types of items:
+You can keep four types of items:
 
 | Item | How to keep it | Where it shows |
 |---|---|---|
 | Show | Select the save button on the show page or in the search results | Profile > **Shows** |
 | Episode | Select the **save** button next to the episode (or in the player bar, or press `S`) | Profile > **Episodes** |
 | Song | Select the **star** next to the song in a playlist (or in the player bar, or press `F`) | Profile > **Songs** |
+| Moment | Play an episode that has no playlist, or no times in its playlist. Select the **star** in the player bar (or press `F`) | Profile > **Songs** |
 
 To remove an item, select the same button again, or select the filled star in the Profile list.
+
+### Shows without a playlist
+
+Some shows have no playlist, for example talk shows and some old episodes. There is no song to star, so the app saves a **moment**: a position in the episode.
+
+1. Play the episode.
+2. At the position that you want to keep, select the **star** in the player bar, or press `F`.
+3. To give the moment a name, open **Profile > Songs** and select the range button of the moment.
+
+The show page shows your moments below the episode. A moment plays to its end mark. Without an end mark, it plays to the end of the episode. Set the end in the same way as for a song: see [Song start and end](#5-song-start-and-end). If you name both the artist and the title, the app also looks for the length of the song.
 
 ### Songs starred from a live stream
 
@@ -118,6 +129,8 @@ When it finds the song, it moves your favourite to that playlist row and shows a
 
 1. Open **Profile > Songs**.
 2. Select the play button of a song.
+
+The show page of the song opens, with the playlist open on that song. To go back to the list, select **Profile** next to the search field. To open the show page without playing, select the name of the song.
 
 The app plays that song and then all the songs below it in the list. Each song stops at its end (see the next section). Then the next song starts.
 
@@ -228,7 +241,7 @@ There are two sets of shortcuts:
 | Previous / next song | `J` / `K` | (media keys) |
 | Previous / next episode | `,` / `.` | `Ctrl+Shift+F6` / `Ctrl+Shift+F7` |
 | Mute | `M` | `Ctrl+Shift+F8` |
-| Star this song | `F` | `Ctrl+Shift+F9` |
+| Star this song, or save this moment | `F` | `Ctrl+Shift+F9` |
 | Mark song end | `E` | none |
 | Edit song range | `B` | none |
 | Save this episode | `S` | `Ctrl+Shift+F10` |

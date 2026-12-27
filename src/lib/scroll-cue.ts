@@ -1,11 +1,10 @@
 // When the nav brand stops being a wordmark and becomes a scroll-to-top control.
 //
-// The show and live views already say "you have scrolled" once: the inline
-// "← All shows" link leaves the top of <main> and its floating pill takes over
-// (see BackButton). The brand flips on the same travel so the two read as one
-// change of state rather than two unrelated ones — but by measurement rather
-// than by that link, because the catalog and profile views have no back link
-// and the brand still has to offer the ride back up there.
+// The live view already says "you have scrolled" once: the inline "← All shows" link
+// leaves the top of <main> and its floating pill takes over (see BackButton). The brand
+// flips on the same travel so the two read as one change of state rather than two
+// unrelated ones, but by measurement rather than by that link, because the other views
+// have no such link and the brand still has to offer the ride back up there.
 //
 // <main>'s own top padding, from .app main in +layout.svelte.
 export const MAIN_PAD_TOP = 20;

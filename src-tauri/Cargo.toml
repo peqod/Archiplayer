@@ -26,7 +26,6 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 csv = "1"
 tokio = { version = "1", features = ["sync", "time", "fs", "io-util"] }
 futures-util = "0.3"
-thiserror = "1"
 
 # Desktop only: the plugin does not build for mobile, and this crate still carries
 # a mobile entry point.

@@ -47,6 +47,11 @@ const ARCHIVE_BACKENDS: &[ArchiveBackend] = &[
         host: "blogfiles.wfmu.org",
         path_prefix: None,
     },
+    // The oldest Wake and Bake Podcast (WP) episodes, from 2017 on.
+    ArchiveBackend {
+        host: "podcast.wfmu.org",
+        path_prefix: None,
+    },
 ];
 const MIN_REQUEST_GAP: Duration = Duration::from_millis(1000);
 const MIN_STATUS_REQUEST_GAP: Duration = Duration::from_millis(250);
@@ -155,8 +160,6 @@ pub struct ParsedTrack {
 pub struct ParsedPlaylistMeta {
     pub show_id: Option<String>,
     pub show_name: Option<String>,
-    pub air_date: Option<String>,
-    pub title: Option<String>,
     pub broadcast_duration_sec: Option<i64>,
 }
 
@@ -478,6 +481,16 @@ fn mdy_from_dotted(mm: &str, dd: &str, yy: &str) -> Option<String> {
     Some(format!("{name} {d}, {year}"))
 }
 
+/// The markup of one list entry: up to the next entry, or a bounded stretch for the last
+/// one. The bound is a byte count, so it is moved back when it lands inside a character.
+fn entry_chunk(html: &str, start: usize, next: Option<usize>, limit: usize) -> &str {
+    let mut end = next.unwrap_or(start + limit).min(html.len());
+    while !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    &html[start..end]
+}
+
 /// Parse the full catalog from https://wfmu.org/playlists/.
 /// Shows appear multiple times (weekday schedule + alphabetical list);
 /// entries seen more than once are treated as currently on air.
@@ -500,11 +513,7 @@ pub fn parse_catalog(html: &str) -> Vec<ParsedShow> {
         .map(|c| (c[1].to_string(), c.get(0).unwrap().end()))
         .collect();
     for (i, (id, start)) in matches.iter().enumerate() {
-        let end = matches
-            .get(i + 1)
-            .map(|(_, s)| *s)
-            .unwrap_or(html.len().min(start + 4000));
-        let chunk = &html[*start..end.min(html.len())];
+        let chunk = entry_chunk(html, *start, matches.get(i + 1).map(|(_, s)| *s), 4000);
         let name = name_re
             .captures(chunk)
             .map(|c| clean_text(&c[1]))
@@ -839,11 +848,7 @@ pub fn parse_show_page(html: &str) -> Vec<ParsedEpisode> {
         if !seen.insert(*id) {
             continue;
         }
-        let end = matches
-            .get(i + 1)
-            .map(|(_, s)| *s)
-            .unwrap_or(html.len().min(start + 3000));
-        let chunk = &html[*start..end.min(html.len())];
+        let chunk = entry_chunk(html, *start, matches.get(i + 1).map(|(_, s)| *s), 3000);
         let air_date = date_re
             .captures(chunk)
             .map(|c| clean_text(&c[1]))
@@ -865,43 +870,6 @@ pub fn parse_show_page(html: &str) -> Vec<ParsedEpisode> {
         });
     }
     episodes
-}
-
-/// Find the playlist belonging to the currently scheduled programme on a station
-/// page. The page also contains older/recent playlist links, so start after the
-/// "Playing Today" heading when it is present.
-pub fn parse_current_playlist(html: &str) -> Option<i64> {
-    static MARKER: OnceLock<Regex> = OnceLock::new();
-    static LINK: OnceLock<Regex> = OnceLock::new();
-    let marker = MARKER.get_or_init(|| Regex::new(r"(?is)playing\s+today").unwrap());
-    let link = LINK.get_or_init(|| Regex::new(r#"/playlists/shows/(\d+)"#).unwrap());
-    let start = marker.find(html).map(|m| m.end()).unwrap_or(0);
-    link.captures(&html[start..])
-        .and_then(|c| c[1].parse::<i64>().ok())
-        .or_else(|| link.captures(html).and_then(|c| c[1].parse::<i64>().ok()))
-}
-
-/// Extract WFMU's channel id from the landing-page polling configuration.
-pub fn parse_channel_id(html: &str) -> Option<i64> {
-    static CID: OnceLock<Regex> = OnceLock::new();
-    let cid = CID.get_or_init(|| Regex::new(r#"[\"']cid[\"']\s*:\s*(\d+)"#).unwrap());
-    cid.captures(html).and_then(|c| c[1].parse().ok())
-}
-
-/// Build the small, now-playing-only request used by WFMU's own channel page.
-/// A deliberately stale hash forces the endpoint to include the current section.
-pub fn channel_nowplaying_url(page_url: &str, channel_id: i64) -> Option<String> {
-    let mut parts = page_url.split('/');
-    // `split('/')` yields the scheme with its trailing colon ("https:"), so drop it.
-    let scheme = parts.next()?.strip_suffix(':')?;
-    let empty = parts.next()?;
-    let host = parts.next()?;
-    if !empty.is_empty() || !matches!(scheme, "http" | "https") || host.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "{scheme}://{host}/channel_landing.php?cid={channel_id}&hashes%5Bnowplaying%5D=stale"
-    ))
 }
 
 /// Parse the JSON response from `channel_landing.php`.
@@ -1031,37 +999,19 @@ fn parse_nowplaying_track(raw: &str) -> (Option<String>, Option<String>) {
 pub fn parse_playlist_meta(html: &str) -> ParsedPlaylistMeta {
     static FEED: OnceLock<Regex> = OnceLock::new();
     static OG_TITLE: OnceLock<Regex> = OnceLock::new();
-    static OG_DESC: OnceLock<Regex> = OnceLock::new();
     let feed = FEED.get_or_init(|| Regex::new(r#"playlistfeed/([A-Za-z0-9_-]+)\.xml"#).unwrap());
     let og_title = OG_TITLE
         .get_or_init(|| Regex::new(r#"<meta\s+property="og:title"\s+content="([^"]+)""#).unwrap());
-    let og_desc = OG_DESC.get_or_init(|| {
-        Regex::new(r#"<meta\s+property="og:description"\s+content="([^"]+)""#).unwrap()
-    });
 
     let show_id = feed.captures(html).map(|c| c[1].to_string());
     let raw_title = og_title.captures(html).map(|c| clean_text(&c[1]));
     let show_name = raw_title
         .as_deref()
         .and_then(|title| title.rsplit_once(": ").map(|(_, show)| show.to_string()));
-    let title = raw_title.as_deref().and_then(|full| {
-        show_name
-            .as_deref()
-            .and_then(|show| full.strip_suffix(&format!(": {show}")))
-            .map(str::to_string)
-            .or_else(|| non_empty(full.to_string()))
-    });
-    let air_date = og_desc.captures(html).and_then(|c| {
-        Regex::new(r"(?i)(?:from|on)\s+([A-Z][a-z]+\s+\d{1,2},\s+\d{4})")
-            .ok()
-            .and_then(|date| date.captures(&c[1]).map(|m| m[1].to_string()))
-    });
     let broadcast_duration_sec = parse_broadcast_duration(html);
     ParsedPlaylistMeta {
         show_id,
         show_name,
-        air_date,
-        title,
         broadcast_duration_sec,
     }
 }
@@ -1296,11 +1246,14 @@ pub fn parse_hms(s: &str) -> Option<i64> {
     let parts: Vec<&str> = s.trim().split(':').collect();
     let nums: Option<Vec<i64>> = parts.iter().map(|p| p.trim().parse::<i64>().ok()).collect();
     let nums = nums?;
-    match nums.as_slice() {
-        [h, m, s] => Some(h * 3600 + m * 60 + s),
-        [m, s] => Some(m * 60 + s),
-        _ => None,
-    }
+    let (h, m, s) = match nums.as_slice() {
+        [h, m, s] => (*h, *m, *s),
+        [m, s] => (0, *m, *s),
+        _ => return None,
+    };
+    h.checked_mul(3600)?
+        .checked_add(m.checked_mul(60)?)?
+        .checked_add(s)
 }
 
 /// Collect a table cell's text while skipping WFMU's `KDBFavIcon` helper spans.
@@ -1493,7 +1446,10 @@ fn parse_playlist_star_first(html: &str) -> Vec<ParsedTrack> {
             .get(index + 1)
             .map(|next| next.start())
             .unwrap_or(html.len());
-        let body = &html[body_start..body_end];
+        // A star with no close of its own finds the next star's.
+        let Some(body) = html.get(body_start..body_end) else {
+            continue;
+        };
         let body = match line_break.find(body) {
             Some(br) => &body[..br.start()],
             None => body,
@@ -1779,6 +1735,7 @@ mod tests {
             "https://arch.wfmu.org/AU/au260711.mp4",
             "https://s3.amazonaws.com/arch.wfmu.org/BT/bt010116r.mp4",
             "https://emory.kfjc.org/archive/ftr/1400_1499/f-1429.mp3",
+            "https://podcast.wfmu.org/WP/wp-20171205p.mp3",
         ] {
             assert_eq!(
                 validate_audio_url(url).expect("approved backend").as_str(),
@@ -1900,17 +1857,6 @@ mod tests {
     }
 
     #[test]
-    fn current_station_playlist_skips_recent_archive_links() {
-        let html = r#"
-            <a href="/playlists/shows/111">recent archive</a>
-            <h2>Playing Today</h2>
-            <a href="/playlists/WA">Wake</a>
-            <a href="/playlists/shows/222">See the playlist</a>
-        "#;
-        assert_eq!(parse_current_playlist(html), Some(222));
-    }
-
-    #[test]
     fn channel_landing_parses_hosted_live_playlist() {
         let status = parse_channel_landing(&fixture("channel_landing_drummer_live.json"))
             .expect("live status");
@@ -1932,16 +1878,6 @@ mod tests {
             Some("Yennadi Meenakshi feat. S.P. Balasubrahmanyam")
         );
         assert_eq!(status.show_name.as_deref(), Some("GTD Radio Stream"));
-    }
-
-    #[test]
-    fn channel_page_config_builds_minimal_poll_url() {
-        let html = r#"KDBchlnd.initialize({"poll_url":"channel_landing.php","cid":4});"#;
-        assert_eq!(parse_channel_id(html), Some(4));
-        assert_eq!(
-            channel_nowplaying_url("https://wfmu.org/drummer", 4).as_deref(),
-            Some("https://wfmu.org/channel_landing.php?cid=4&hashes%5Bnowplaying%5D=stale")
-        );
     }
 
     #[test]
@@ -1985,7 +1921,6 @@ mod tests {
         let meta = parse_playlist_meta(&fixture("playlist_166195.html"));
         assert_eq!(meta.show_id.as_deref(), Some("WA"));
         assert_eq!(meta.show_name.as_deref(), Some("Wake with Clay Pigeon"));
-        assert_eq!(meta.air_date.as_deref(), Some("July 9, 2026"));
         assert_eq!(meta.broadcast_duration_sec, Some(3 * 60 * 60));
     }
 
@@ -2296,5 +2231,123 @@ function kdb_login_iframeResize(id){ var size_el = document.getElementById(id); 
         assert!(parse_m3u("#EXTM3U\nhttps://a/b.mp3").is_err());
         assert!(parse_m3u("#EXTM3U\nhttp://127.0.0.1/private.mp3").is_err());
         assert!(parse_m3u("").is_err());
+    }
+
+    /// Cut a random window out of a real page and damage it the way a bad transfer, a new
+    /// template or a careless DJ would. Every parser has to answer, whatever it is given.
+    fn fuzz_parsers(seed: u64, pages: &[String]) -> Result<(), String> {
+        let mut rng = crate::test_rng::Rng::new(seed);
+        let page = &pages[rng.below(pages.len())];
+        let boundary = |text: &str, mut at: usize| {
+            at = at.min(text.len());
+            while !text.is_char_boundary(at) {
+                at -= 1;
+            }
+            at
+        };
+        let from = boundary(page, rng.below(page.len()));
+        let to = boundary(page, from + 200 + rng.below(9_000));
+        let mut html = page[from..to.max(from)].to_string();
+        const JUNK: [&str; 14] = [
+            "\u{e9}",
+            "\u{1F3B2}",
+            "<",
+            ">",
+            "\"",
+            "&amp;",
+            "</b>",
+            "<b>",
+            "|",
+            "<br><br>",
+            "99999999999999999:59:59",
+            "id=\"KDBepisode-99999999999999999999\"",
+            "id=\"KDBepisode-5\"",
+            "13.45.99 playlist",
+        ];
+        for _ in 0..rng.below(12) {
+            let at = boundary(&html, rng.below(html.len() + 1));
+            if rng.chance(70) {
+                let junk = JUNK[rng.below(JUNK.len())].repeat(1 + rng.below(6));
+                html.insert_str(at, &junk);
+            } else {
+                let end = boundary(&html, at + rng.below(300));
+                html.replace_range(at..end.max(at), "");
+            }
+        }
+        if rng.chance(50) {
+            // The last entry of a page is cut at a fixed distance.
+            html.push_str(
+                "<span id=\"KDBepisode-7\"></span><span id=\"KDBprogram-ZZ\"><b>Z</b>/playlists/ZZ",
+            );
+            html.push_str(&"a".repeat(rng.below(4)));
+            html.push_str(&"\u{e9}".repeat(2_500));
+        }
+        std::panic::catch_unwind(|| {
+            for track in parse_playlist(&html) {
+                assert!(plausible_track(&track));
+                assert!(track.artist.is_some() || track.title.is_some());
+                assert!(track.start_sec.unwrap_or(0) >= 0);
+            }
+            let episodes = parse_show_page(&html);
+            let mut ids: Vec<i64> = episodes.iter().map(|e| e.id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), episodes.len());
+            parse_catalog(&html);
+            parse_show_description(&html);
+            parse_show_archive_years(&html, "BK");
+            parse_playlist_meta(&html);
+            parse_playlist_archive(&html);
+            parse_archiveplayer_offset(&html);
+            parse_live_schedule(&html);
+            parse_live_nowplaying(&html);
+            parse_homepage_live_status(&html);
+            if let Ok(url) = parse_archiveplayer(&html) {
+                assert!(validate_audio_url(&url).is_ok());
+            }
+            let _ = parse_m3u(&html);
+            let _ = parse_rethink_live_page(&html);
+            parse_channel_landing(&html);
+        })
+        .map_err(|cause| {
+            let text = cause
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| cause.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            format!("seed {seed}: {text}")
+        })
+    }
+
+    fn parser_shard(shard: u64) {
+        let pages: Vec<String> = [
+            "archiveplayer_165804.html",
+            "playlist_166195.html",
+            "playlist_91603.html",
+            "playlists_index.html",
+            "show_BK.html",
+            "show_WA.html",
+        ]
+        .iter()
+        .map(|name| fixture(name))
+        .collect();
+        crate::test_rng::check(shard, 60, |seed| fuzz_parsers(seed, &pages));
+    }
+
+    #[test]
+    fn damaged_pages_never_break_a_parser_0() {
+        parser_shard(0);
+    }
+    #[test]
+    fn damaged_pages_never_break_a_parser_1() {
+        parser_shard(1);
+    }
+    #[test]
+    fn damaged_pages_never_break_a_parser_2() {
+        parser_shard(2);
+    }
+    #[test]
+    fn damaged_pages_never_break_a_parser_3() {
+        parser_shard(3);
     }
 }

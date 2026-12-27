@@ -2,7 +2,7 @@
   import { fmtTime, type Track } from "$lib/api";
   import Icon from "$lib/Icon.svelte";
   import { playGlyph } from "$lib/play-icon";
-  import { canPlayExactTrack } from "$lib/track-playback";
+  import { effectiveStart, isOwnRow, songLabel } from "$lib/track-playback";
 
   let {
     track,
@@ -24,12 +24,19 @@
     onshare?: () => void;
   } = $props();
 
-  const exactPlaybackAvailable = $derived(
-    canPlayExactTrack(playable, track.start_sec),
-  );
+  // The listener's own start counts too, so a song starred in a playlist without times
+  // plays from there.
+  const start = $derived(effectiveStart(track.start_sec, track.manual_start_sec));
+  const exactPlaybackAvailable = $derived(playable && start.known);
+  const unnamed = $derived(isOwnRow(track) && track.artist === null && track.title === null);
 </script>
 
-<div class="track" class:now={current} aria-current={current ? "true" : undefined}>
+<div
+  class="track"
+  class:now={current}
+  data-track-id={track.id}
+  aria-current={current ? "true" : undefined}
+>
   {#if playable && onplay}
     <button
       class="tplay"
@@ -39,22 +46,22 @@
         ? "No timestamp available"
         : current
           ? playing ? "Pause song" : "Resume song"
-          : `Play at ${fmtTime(track.start_sec!)}`}
+          : `Play at ${fmtTime(start.sec)}`}
       aria-label={!exactPlaybackAvailable
         ? "Exact-song playback unavailable: no timestamp"
         : current
           ? playing ? "Pause song" : "Resume song"
-          : `Play song at ${fmtTime(track.start_sec!)}`}
+          : `Play song at ${fmtTime(start.sec)}`}
     ><Icon name={playGlyph(exactPlaybackAvailable && current, playing)} /></button>
   {:else}
     <span class="tplay-spacer" aria-hidden="true"></span>
   {/if}
   <span
     class="ttime"
-    title={timeLabel === null && track.start_sec === null ? "No timestamp available" : undefined}
-  >{timeLabel ?? (track.start_sec !== null ? fmtTime(track.start_sec) : "No time")}</span>
+    title={timeLabel === null && !start.known ? "No timestamp available" : undefined}
+  >{timeLabel ?? (start.known ? fmtTime(start.sec) : "No time")}</span>
   <span class="tartist ellipsis">{track.artist ?? ""}</span>
-  <span class="ttitle ellipsis">{track.title ?? ""}</span>
+  <span class="ttitle ellipsis">{unnamed ? songLabel(track, "") : (track.title ?? "")}</span>
   <span class="talbum ellipsis">{track.album ?? ""}</span>
   <div class="tactions">
     <button

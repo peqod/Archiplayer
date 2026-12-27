@@ -145,6 +145,22 @@ fn sanitize_filename(name: &str, max_chars: usize) -> String {
     }
 }
 
+/// A running download writes at least every read timeout (30 s), so a partial file that has
+/// been still for this long was left behind by a crash or a power cut.
+const ABANDONED_PART_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Without this, one interrupted run would block the episode for good: the partial file is
+/// reserved with `create_new`, which refuses to reuse it.
+fn remove_abandoned_part(tmp: &std::path::Path) {
+    let idle = std::fs::metadata(tmp)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok());
+    if idle.is_some_and(|idle| idle > ABANDONED_PART_AFTER) {
+        let _ = std::fs::remove_file(tmp);
+    }
+}
+
 #[tauri::command]
 pub async fn download_episode(
     episode_id: i64,
@@ -251,6 +267,7 @@ async fn download_episode_inner(
     };
     let total = resp.content_length().unwrap_or(0) as i64;
     let tmp = dir.join(format!("{episode_id}.part"));
+    remove_abandoned_part(&tmp);
     // `create_new` refuses to clobber a stale/concurrent partial file. Construct the guard only
     // after this succeeds so a failed reservation never deletes a file owned by another process.
     let mut file = tokio::fs::OpenOptions::new()
@@ -345,7 +362,7 @@ async fn download_episode_inner(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_name, ActiveDownloadGuard};
+    use super::{build_name, remove_abandoned_part, ActiveDownloadGuard, ABANDONED_PART_AFTER};
     use std::collections::HashSet;
     use std::sync::Mutex;
 
@@ -365,6 +382,21 @@ mod tests {
         assert!(first.ends_with(" - 42"));
         assert!(second.ends_with(" - 43"));
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn only_an_abandoned_partial_file_is_cleared() {
+        let part = std::env::temp_dir().join(format!("archiplayer-{}.part", std::process::id()));
+        let file = std::fs::File::create(&part).unwrap();
+        remove_abandoned_part(&part);
+        assert!(part.exists(), "a file still being written stays");
+
+        file.set_modified(std::time::SystemTime::now() - ABANDONED_PART_AFTER * 2)
+            .unwrap();
+        drop(file);
+        remove_abandoned_part(&part);
+        assert!(!part.exists());
+        remove_abandoned_part(&part);
     }
 
     #[test]

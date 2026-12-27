@@ -1,5 +1,5 @@
 /** Keep closing speech, jingles, and slightly late playlist timing inside the episode. */
-export const ARCHIVE_END_GRACE_SEC = 30;
+const ARCHIVE_END_GRACE_SEC = 30;
 
 /** User-facing archive length, including pre-roll and end grace but excluding spill. */
 export function effectiveArchiveDuration(

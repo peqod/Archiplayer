@@ -12,7 +12,9 @@
   import { playGlyph } from "$lib/play-icon";
   import TrackRow from "$lib/TrackRow.svelte";
   import { player } from "$lib/player.svelte";
+  import { onLibraryChange } from "$lib/library-events";
   import { reportError } from "$lib/toaster.svelte";
+  import { applyToTracks } from "$lib/track-playback";
   import { onMount } from "svelte";
 
   const streamId = $derived($page.params.id ?? "");
@@ -63,18 +65,17 @@
     };
   });
 
+  onMount(() =>
+    onLibraryChange((change) => {
+      if (!detail || change.type === "moment") return;
+      const tracks = applyToTracks(detail.tracks, 0, change);
+      if (tracks !== detail.tracks) detail = { ...detail, tracks };
+    }),
+  );
+
   async function favourite(track: Track) {
     try {
-      const favourite = await api.toggleFavourite("track", String(track.id));
-      if (detail) {
-        detail = {
-          ...detail,
-          tracks: detail.tracks.map((candidate) =>
-            candidate.id === track.id ? { ...candidate, favourite } : candidate,
-          ),
-        };
-      }
-      player.setTrackFavourite(track.id, favourite);
+      await player.toggleSongFavourite(track);
     } catch (cause) {
       reportError(cause, (m) => (error = m));
     }

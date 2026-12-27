@@ -10,16 +10,24 @@
   type Props = {
     text: string;
     href?: string;
+    /** Runs instead of the plain link; the `href` stays for hover and assistive tech. */
+    onfollow?: () => void;
     tone?: "default" | "danger";
   };
 
-  let { text, href, tone = "default" }: Props = $props();
+  let { text, href, onfollow, tone = "default" }: Props = $props();
   let viewport: HTMLSpanElement;
   let probe: HTMLSpanElement;
   let overflowing = $state(false);
   let distance = $state(0);
   let duration = $state(0);
   let measureFrame = 0;
+
+  function follow(event: MouseEvent) {
+    if (!onfollow) return;
+    event.preventDefault();
+    onfollow();
+  }
 
   function measure() {
     measureFrame = 0;
@@ -67,7 +75,7 @@
 >
   <span class="track">
     <span class="copy">
-      {#if href}<a {href}>{text}</a>{:else}{text}{/if}
+      {#if href}<a {href} onclick={follow}>{text}</a>{:else}{text}{/if}
     </span>
     <span class="copy duplicate" aria-hidden="true">{text}</span>
   </span>

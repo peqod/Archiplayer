@@ -2,7 +2,9 @@
   import { api, type Show } from "$lib/api";
   import { player, type QueueItem } from "$lib/player.svelte";
   import { selectRandomPlayback } from "$lib/random-show";
+  import { backLink } from "$lib/show-link";
   import { goto } from "$app/navigation";
+  import { page } from "$app/stores";
   import { onMount } from "svelte";
 
   // Persistent catalog bar for views that have no show list of their own (e.g. the
@@ -11,6 +13,10 @@
   // `reverse` is owned by the host view (bound) so the toggle sits in the alpha bar
   // without moving the affordance elsewhere.
   let { reverse = $bindable(false) }: { reverse?: boolean } = $props();
+
+  // Lives in this bar because the bar stays put while the episodes scroll: the link is
+  // always in reach and never lies on top of a row.
+  const back = $derived(backLink($page.state.from));
 
   let shows = $state<Show[]>([]);
   let query = $state("");
@@ -77,23 +83,26 @@
 </script>
 
 <div class="catnav">
-  <form class="search-wrap" onsubmit={submitSearch}>
-    <input
-      class="search"
-      type="search"
-      aria-label="Search shows, DJs, and songs"
-      placeholder="Search shows, DJs, songs…"
-      bind:value={query}
-    />
-    <button
-      class="dice"
-      type="button"
-      onclick={randomShow}
-      disabled={!shows.length || randomBusy}
-      title="Play a random show and episode"
-      aria-label="Play a random show and episode"
-    >{randomBusy ? "…" : "🎲"}</button>
-  </form>
+  <div class="top-row">
+    <a class="back" href={back.href}>{back.label}</a>
+    <form class="search-wrap" onsubmit={submitSearch}>
+      <input
+        class="search"
+        type="search"
+        aria-label="Search shows, DJs, and songs"
+        placeholder="Search shows, DJs, songs…"
+        bind:value={query}
+      />
+      <button
+        class="dice"
+        type="button"
+        onclick={randomShow}
+        disabled={!shows.length || randomBusy}
+        title="Play a random show and episode"
+        aria-label="Play a random show and episode"
+      >{randomBusy ? "…" : "🎲"}</button>
+    </form>
+  </div>
   <div class="alpha" role="group" aria-label="Catalog navigation and episode order">
     <button
       class="fav-filter"
@@ -128,10 +137,35 @@
     padding: 12px 0;
     margin-bottom: 4px;
   }
+  .top-row {
+    display: flex;
+    align-items: stretch;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  /* The same box as the search field beside it, so the two read as one row. */
+  .back {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    padding: 0 12px;
+    border: 1px solid var(--c-border);
+    border-radius: 8px;
+    background: var(--c-surface);
+    color: var(--c-dim);
+    font-size: 14px;
+    white-space: nowrap;
+  }
+  .back:hover {
+    border-color: var(--c-accent);
+    color: var(--c-accent);
+    text-decoration: none;
+  }
   .search-wrap {
     position: relative;
+    flex: 1 1 auto;
+    min-width: 0;
     max-width: 520px;
-    margin-bottom: 10px;
   }
   .search {
     width: 100%;

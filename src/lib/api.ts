@@ -40,6 +40,7 @@ export interface Track {
   label: string | null;
   comments: string | null;
   start_sec: number | null;
+  /** Set on live rows (provider id) and on the listener's own rows, see `isOwnRow`. */
   source_id: string | null;
   played_at: number | null;
   favourite: boolean;
@@ -156,7 +157,6 @@ export interface DownloadRow {
   show_name: string | null;
   air_date: string | null;
   title: string | null;
-  has_audio: boolean;
 }
 
 export interface LiveStream {
@@ -260,6 +260,10 @@ export const api = {
   // has gone dead (see the self-heal path in player.svelte.ts).
   resolveAudio: (episodeId: number, force = false) =>
     invoke<AudioSource>("resolve_audio", { episodeId, force }),
+  /** A cached episode, with no network: `getShow` can walk a whole archive first. */
+  getEpisode: (episodeId: number) =>
+    invoke<{ episode: Episode; show_name: string }>("get_episode", { episodeId }),
+  /** Pages use `toggleFavourite` in library-events.ts, which also tells every other copy. */
   toggleFavourite: (kind: "show" | "episode" | "track", refId: string) =>
     invoke<boolean>("toggle_favourite", { kind, refId }),
   listFavourites: () => invoke<Favourites>("list_favourites"),
@@ -272,14 +276,20 @@ export const api = {
     invoke<void>("set_track_start", { trackId, startSec }),
   setTrackRange: (trackId: number, startSec: number | null, endSec: number | null) =>
     invoke<void>("set_track_range", { trackId, startSec, endSec }),
+  /** Save a point in an episode as a favourite (show-relative seconds). */
+  saveMoment: (episodeId: number, startSec: number) =>
+    invoke<Track>("save_moment", { episodeId, startSec }),
+  nameMoment: (trackId: number, artist: string, title: string) =>
+    invoke<Track>("name_moment", { trackId, artist, title }),
   /** Move song favourites starred from a live stream to their archived copy. Returns how many moved. */
   relinkLiveFavourites: () => invoke<number>("relink_live_favourites"),
+  /** A null `position` leaves the episode's resume marker alone. */
   recordListen: (
     sessionId: string,
     episodeId: number,
     seconds: number,
     completed: boolean,
-    position: number,
+    position: number | null,
     duration: number,
   ) =>
     invoke<void>("record_listen", {

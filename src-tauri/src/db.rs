@@ -107,6 +107,181 @@ pub enum TrackSyncMode {
     AppendObservations,
 }
 
+/// `source_id` prefix of rows the listener owns rather than WFMU: saved moments, and
+/// favourites whose song left the playlist. A playlist sync never overwrites them.
+pub const USER_ROW: &str = "user:";
+/// A favourite whose song is no longer in the playlist WFMU serves.
+const KEPT_ROW: &str = "user:kept-";
+/// Listener rows sort behind every playlist row.
+const USER_SEQ: i64 = 1_000_000;
+/// Two moments closer than this are one press repeated, not two moments.
+const MOMENT_GAP_SEC: i64 = 5;
+
+/// A cached playlist row, as the snapshot sync compares it with the page.
+struct CachedRow {
+    id: i64,
+    artist: Option<String>,
+    title: Option<String>,
+    album: Option<String>,
+    start_sec: Option<i64>,
+    favourite: bool,
+    kept: bool,
+}
+
+/// Levenshtein distance, for telling a corrected name from a different one.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = diagonal + usize::from(ca != *cb);
+            diagonal = row[j + 1];
+            row[j + 1] = cost.min(row[j] + 1).min(diagonal + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// Whether `new` reads as a correction of `old`: the same name, a name filled in, a
+/// longer or shorter form of it, or one with a few letters changed.
+fn same_or_corrected(old: Option<&str>, new: Option<&str>) -> bool {
+    let old = crate::musicbrainz::normalize(old.unwrap_or_default());
+    let new = crate::musicbrainz::normalize(new.unwrap_or_default());
+    if old == new || old.is_empty() {
+        return true;
+    }
+    if new.is_empty() {
+        return false;
+    }
+    let (short, long) = if old.len() < new.len() {
+        (&old, &new)
+    } else {
+        (&new, &old)
+    };
+    if short.chars().count() >= 4 && long.contains(short.as_str()) {
+        return true;
+    }
+    edit_distance(&old, &new) * 3 <= old.chars().count().max(new.chars().count())
+}
+
+fn is_correction(old: &CachedRow, new: &crate::wfmu::ParsedTrack) -> bool {
+    (old.artist.is_some() || old.title.is_some())
+        && same_or_corrected(old.artist.as_deref(), new.artist.as_deref())
+        && same_or_corrected(old.title.as_deref(), new.title.as_deref())
+}
+
+/// Decide which cached row each parsed track continues, by song and not by position.
+///
+/// DJs edit playlists while they are on air, so a row number says little: one song
+/// inserted at the top would hand every favourite below it to its neighbour. In order:
+/// 1. the longest run of unchanged songs, in order (a repeated song keeps its place);
+/// 2. songs that moved, and favourites that had left the playlist and are back;
+/// 3. a row corrected in place, i.e. the leftover right after a matched neighbour. A
+///    favourite only takes part when the new text really is a correction of its song.
+fn align_tracks(old: &[CachedRow], new: &[crate::wfmu::ParsedTrack]) -> Vec<Option<usize>> {
+    let same =
+        |o: &CachedRow, n: &crate::wfmu::ParsedTrack| o.artist == n.artist && o.title == n.title;
+    let in_playlist = old.iter().take_while(|row| !row.kept).count();
+    let (rows, columns) = (in_playlist, new.len());
+    let mut picked: Vec<Option<usize>> = vec![None; columns];
+    let mut used = vec![false; old.len()];
+
+    let width = columns + 1;
+    let mut best = vec![0u32; (rows + 1) * width];
+    let score = |o: usize, n: usize| -> u32 {
+        if !same(&old[o], &new[n]) {
+            0
+        } else if old[o].start_sec == new[n].start_sec {
+            3
+        } else {
+            2
+        }
+    };
+    for o in (0..rows).rev() {
+        for n in (0..columns).rev() {
+            let skip = best[(o + 1) * width + n].max(best[o * width + n + 1]);
+            let points = score(o, n);
+            let take = if points > 0 {
+                points + best[(o + 1) * width + n + 1]
+            } else {
+                0
+            };
+            best[o * width + n] = skip.max(take);
+        }
+    }
+    let (mut o, mut n) = (0, 0);
+    while o < rows && n < columns {
+        let here = best[o * width + n];
+        let points = score(o, n);
+        if points > 0 && here == points + best[(o + 1) * width + n + 1] {
+            picked[n] = Some(o);
+            used[o] = true;
+            o += 1;
+            n += 1;
+        } else if here == best[(o + 1) * width + n] {
+            o += 1;
+        } else {
+            n += 1;
+        }
+    }
+
+    for n in 0..columns {
+        if picked[n].is_some() {
+            continue;
+        }
+        if let Some(o) = (0..old.len()).find(|&o| !used[o] && same(&old[o], &new[n])) {
+            picked[n] = Some(o);
+            used[o] = true;
+        }
+    }
+
+    for n in 0..columns {
+        if picked[n].is_some() {
+            continue;
+        }
+        let after = match n.checked_sub(1) {
+            None => Some(0),
+            Some(before) => picked[before].map(|o| o + 1),
+        };
+        if let Some(o) = after.filter(|&o| o < in_playlist && !used[o]) {
+            if !old[o].favourite || is_correction(&old[o], &new[n]) {
+                picked[n] = Some(o);
+                used[o] = true;
+            }
+        }
+    }
+    picked
+}
+
+/// Remove a track row and everything that hangs on it.
+fn delete_track(conn: &Connection, fts: bool, id: i64) -> Result<(), rusqlite::Error> {
+    conn.execute("DELETE FROM track_ends WHERE track_id=?1", [id])?;
+    conn.execute("DELETE FROM live_relink WHERE track_id=?1", [id])?;
+    conn.execute(
+        "DELETE FROM favourites WHERE kind='track' AND ref_id=?1",
+        [id.to_string()],
+    )?;
+    if fts {
+        conn.execute("DELETE FROM tracks_fts WHERE track_id=?1", [id.to_string()])?;
+    }
+    conn.execute("DELETE FROM tracks WHERE id=?1", [id])?;
+    Ok(())
+}
+
+/// (Re)write a track's search entry from its stored row.
+fn index_track(conn: &Connection, id: i64) -> Result<(), rusqlite::Error> {
+    conn.execute("DELETE FROM tracks_fts WHERE track_id=?1", [id.to_string()])?;
+    conn.execute(
+        "INSERT INTO tracks_fts (artist, title, album, track_id, episode_id)
+         SELECT artist, title, album, CAST(id AS TEXT), CAST(episode_id AS TEXT)
+         FROM tracks WHERE id=?1",
+        [id],
+    )?;
+    Ok(())
+}
+
 fn is_iso_date(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 10
@@ -674,7 +849,8 @@ impl Db {
             "SELECT e.id, e.show_id, e.air_date, e.title, e.archive_id, e.audio_url, e.has_audio,
                     EXISTS(SELECT 1 FROM favourites f WHERE f.kind='episode' AND f.ref_id = CAST(e.id AS TEXT)),
                     d.path, COALESCE(d.status,''),
-                    (SELECT COUNT(*) FROM tracks t WHERE t.episode_id = e.id),
+                    (SELECT COUNT(*) FROM tracks t WHERE t.episode_id = e.id
+                       AND (t.source_id IS NULL OR t.source_id NOT LIKE 'user:%')),
                     e.resume_sec, e.duration_sec, e.completed, e.offset_sec, e.broadcast_duration_sec
              FROM episodes e LEFT JOIN downloads d ON d.episode_id = e.id
              WHERE e.show_id = ?1
@@ -709,7 +885,8 @@ impl Db {
             "SELECT e.id, e.show_id, e.air_date, e.title, e.archive_id, e.audio_url, e.has_audio,
                     EXISTS(SELECT 1 FROM favourites f WHERE f.kind='episode' AND f.ref_id = CAST(e.id AS TEXT)),
                     d.path, COALESCE(d.status,''),
-                    (SELECT COUNT(*) FROM tracks t WHERE t.episode_id = e.id),
+                    (SELECT COUNT(*) FROM tracks t WHERE t.episode_id = e.id
+                       AND (t.source_id IS NULL OR t.source_id NOT LIKE 'user:%')),
                     e.resume_sec, e.duration_sec, e.completed, e.offset_sec, e.broadcast_duration_sec
              FROM episodes e LEFT JOIN downloads d ON d.episode_id = e.id
              WHERE e.id = ?1",
@@ -799,9 +976,10 @@ impl Db {
         Ok(())
     }
 
-    /// Synchronize playlist rows without deleting existing identities. Snapshots update
-    /// rows by sequence and append new rows; observations only append when the last
-    /// artist/title changed. Both paths preserve track ids and therefore favourites.
+    /// Synchronize playlist rows without deleting existing identities. Snapshots follow
+    /// each song to wherever the page now lists it (see `align_tracks`); observations only
+    /// append when the last artist/title changed. Both paths preserve track ids and
+    /// therefore favourites.
     pub fn sync_tracks(
         &mut self,
         episode_id: i64,
@@ -810,70 +988,104 @@ impl Db {
     ) -> Result<(), rusqlite::Error> {
         let fts = self.fts;
         let tx = self.conn.transaction()?;
-        let mut synced = Vec::new();
+        let mut reindex: Vec<i64> = Vec::new();
         match mode {
+            // An *empty* snapshot is not authoritative: a fetch that failed or a template the
+            // parsers did not recognize must not destroy a good cached playlist.
+            TrackSyncMode::Snapshot if tracks.is_empty() => {}
             TrackSyncMode::Snapshot => {
-                let existing: Vec<(i64, i64)> = {
-                    let mut statement =
-                        tx.prepare("SELECT seq, id FROM tracks WHERE episode_id=?1 ORDER BY seq")?;
+                let existing: Vec<CachedRow> = {
+                    let mut statement = tx.prepare(
+                        "SELECT t.id, t.artist, t.title, t.album, t.start_sec,
+                                EXISTS(SELECT 1 FROM favourites f
+                                       WHERE f.kind='track' AND f.ref_id=CAST(t.id AS TEXT)),
+                                COALESCE(t.source_id LIKE 'user:%', 0)
+                         FROM tracks t
+                         WHERE t.episode_id=?1
+                           AND (t.source_id IS NULL OR t.source_id NOT LIKE 'user:%'
+                                OR t.source_id LIKE 'user:kept-%')
+                         ORDER BY 7, t.seq, t.id",
+                    )?;
                     let rows = statement
-                        .query_map([episode_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                        .query_map([episode_id], |row| {
+                            Ok(CachedRow {
+                                id: row.get(0)?,
+                                artist: row.get(1)?,
+                                title: row.get(2)?,
+                                album: row.get(3)?,
+                                start_sec: row.get(4)?,
+                                favourite: row.get(5)?,
+                                kept: row.get(6)?,
+                            })
+                        })?
                         .collect::<Result<_, _>>()?;
                     rows
                 };
-                for (index, track) in tracks.iter().enumerate() {
+                let picked = align_tracks(&existing, tracks);
+                let mut continued = vec![false; existing.len()];
+                for (index, (track, old)) in tracks.iter().zip(&picked).enumerate() {
                     let seq = index as i64;
-                    let track_id = if let Some((_, id)) = existing.iter().find(|(s, _)| *s == seq) {
-                        // The row is reused by position. When a reparse puts a different
-                        // song at this seq, its stored end and length belong to the old one.
-                        tx.execute(
-                            "DELETE FROM track_ends WHERE track_id=?1 AND EXISTS(
-                                 SELECT 1 FROM tracks WHERE id=?1 AND (artist IS NOT ?2 OR title IS NOT ?3))",
-                            params![id, track.artist, track.title],
-                        )?;
-                        tx.execute(
-                            "UPDATE tracks SET artist=?3, title=?4, album=?5, label=?6, comments=?7, start_sec=?8
-                             WHERE episode_id=?1 AND seq=?2",
-                            params![episode_id, seq, track.artist, track.title, track.album, track.label, track.comments, track.start_sec],
-                        )?;
-                        *id
-                    } else {
+                    let Some(old) = *old else {
                         tx.execute(
                             "INSERT INTO tracks (episode_id, seq, artist, title, album, label, comments, start_sec)
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                             params![episode_id, seq, track.artist, track.title, track.album, track.label, track.comments, track.start_sec],
                         )?;
-                        tx.last_insert_rowid()
+                        reindex.push(tx.last_insert_rowid());
+                        continue;
                     };
-                    synced.push((track_id, track));
-                }
-                // A snapshot is authoritative about its own length, so a playlist that
-                // shrank must lose its tail — otherwise rows from an earlier, longer parse
-                // survive forever. An *empty* snapshot is not treated as authoritative: a
-                // fetch that failed or a template the parsers didn't recognize must not
-                // destroy a good cached playlist, so the existing rows stay put.
-                if !tracks.is_empty() {
-                    let surplus: Vec<i64> = existing
-                        .iter()
-                        .filter(|(seq, _)| *seq >= tracks.len() as i64)
-                        .map(|(_, id)| *id)
-                        .collect();
-                    for id in surplus {
-                        tx.execute("DELETE FROM tracks WHERE id=?1", params![id])?;
-                        tx.execute("DELETE FROM track_ends WHERE track_id=?1", params![id])?;
-                        if fts {
+                    continued[old] = true;
+                    let row = &existing[old];
+                    if row.artist != track.artist || row.title != track.title {
+                        // The stored length was looked up under the old name. The listener's
+                        // own marks stay with a corrected song, and go with a replaced one.
+                        if is_correction(row, track) {
                             tx.execute(
-                                "DELETE FROM tracks_fts WHERE track_id=?1",
-                                params![id.to_string()],
+                                "UPDATE track_ends SET length_sec=NULL, mbid=NULL, checked_at=NULL
+                                 WHERE track_id=?1",
+                                [row.id],
                             )?;
+                        } else {
+                            tx.execute("DELETE FROM track_ends WHERE track_id=?1", [row.id])?;
                         }
+                    }
+                    if row.artist != track.artist
+                        || row.title != track.title
+                        || row.album != track.album
+                    {
+                        reindex.push(row.id);
+                    }
+                    tx.execute(
+                        "UPDATE tracks SET seq=?2, artist=?3, title=?4, album=?5, label=?6, comments=?7,
+                             start_sec=?8,
+                             source_id=CASE WHEN source_id LIKE 'user:%' THEN NULL ELSE source_id END
+                         WHERE id=?1",
+                        params![row.id, seq, track.artist, track.title, track.album, track.label, track.comments, track.start_sec],
+                    )?;
+                }
+                // A snapshot is authoritative about its own length, so a playlist that shrank
+                // loses its tail. A favourite is the listener's, though: when its song leaves
+                // the playlist, the row stays as theirs instead of vanishing.
+                for (row, continued) in existing.iter().zip(continued) {
+                    if continued || row.kept {
+                        continue;
+                    }
+                    if row.favourite {
+                        tx.execute(
+                            "UPDATE tracks SET source_id=?2, seq=?3 WHERE id=?1",
+                            params![row.id, format!("{KEPT_ROW}{}", row.id), USER_SEQ + row.id],
+                        )?;
+                    } else {
+                        delete_track(&tx, fts, row.id)?;
                     }
                 }
             }
             TrackSyncMode::AppendObservations => {
                 let mut previous: Option<(i64, Option<String>, Option<String>)> = tx
                     .query_row(
-                        "SELECT seq, artist, title FROM tracks WHERE episode_id=?1 ORDER BY seq DESC LIMIT 1",
+                        "SELECT seq, artist, title FROM tracks
+                         WHERE episode_id=?1 AND (source_id IS NULL OR source_id NOT LIKE 'user:%')
+                         ORDER BY seq DESC LIMIT 1",
                         [episode_id],
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
@@ -892,28 +1104,14 @@ impl Db {
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                         params![episode_id, seq, track.artist, track.title, track.album, track.label, track.comments, track.start_sec],
                     )?;
-                    synced.push((tx.last_insert_rowid(), track));
+                    reindex.push(tx.last_insert_rowid());
                     previous = Some((seq, track.artist.clone(), track.title.clone()));
                 }
             }
         }
         if fts {
-            for (track_id, track) in synced {
-                tx.execute(
-                    "DELETE FROM tracks_fts WHERE track_id=?1",
-                    params![track_id.to_string()],
-                )?;
-                tx.execute(
-                    "INSERT INTO tracks_fts (artist, title, album, track_id, episode_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        track.artist,
-                        track.title,
-                        track.album,
-                        track_id.to_string(),
-                        episode_id.to_string()
-                    ],
-                )?;
+            for track_id in reindex {
+                index_track(&tx, track_id)?;
             }
         }
         tx.execute(
@@ -921,6 +1119,18 @@ impl Db {
             params![episode_id, Self::now()],
         )?;
         tx.commit()
+    }
+
+    pub fn get_track(&self, id: i64) -> Result<Track, rusqlite::Error> {
+        let episode_id =
+            self.conn
+                .query_row("SELECT episode_id FROM tracks WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })?;
+        self.list_tracks(episode_id)?
+            .into_iter()
+            .find(|track| track.id == id)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)
     }
 
     pub fn list_tracks(&self, episode_id: i64) -> Result<Vec<Track>, rusqlite::Error> {
@@ -965,7 +1175,8 @@ impl Db {
         let fts = self.fts;
         let tx = self.conn.transaction()?;
         let mut next_seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq) + 1, 0) FROM tracks WHERE episode_id=?1",
+            "SELECT COALESCE(MAX(seq) + 1, 0) FROM tracks
+             WHERE episode_id=?1 AND (source_id IS NULL OR source_id NOT LIKE 'user:%')",
             [episode_id],
             |row| row.get(0),
         )?;
@@ -1024,21 +1235,7 @@ impl Db {
                 tx.last_insert_rowid()
             };
             if fts {
-                tx.execute(
-                    "DELETE FROM tracks_fts WHERE track_id=?1",
-                    [track_id.to_string()],
-                )?;
-                tx.execute(
-                    "INSERT INTO tracks_fts (artist, title, album, track_id, episode_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        track.artist,
-                        track.title,
-                        track.album,
-                        track_id.to_string(),
-                        episode_id.to_string()
-                    ],
-                )?;
+                index_track(&tx, track_id)?;
             }
         }
         tx.execute(
@@ -1165,20 +1362,18 @@ impl Db {
         Ok(())
     }
 
-    /// Real WFMU episodes (positive id) aired on `date_iso`, other than `exclude`, with
-    /// whether each has audio. Synthetic live episodes have negative ids and never match.
+    /// Real WFMU episodes (positive id) aired on `date_iso`, other than `exclude`.
+    /// Synthetic live episodes have negative ids and never match.
     pub fn real_episodes_on(
         &self,
         date_iso: &str,
         exclude: i64,
-    ) -> Result<Vec<(i64, bool)>, rusqlite::Error> {
+    ) -> Result<Vec<i64>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, has_audio FROM episodes
+            "SELECT id FROM episodes
              WHERE id > 0 AND id <> ?2 AND COALESCE(air_date_iso, air_date) = ?1",
         )?;
-        let rows = stmt.query_map(params![date_iso, exclude], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? != 0))
-        })?;
+        let rows = stmt.query_map(params![date_iso, exclude], |r| r.get(0))?;
         rows.collect()
     }
 
@@ -1200,6 +1395,7 @@ impl Db {
         if from == to {
             return Ok(());
         }
+        let fts = self.fts;
         let tx = self.conn.transaction()?;
         let target_is_fav: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM favourites WHERE kind='track' AND ref_id=?1)",
@@ -1239,6 +1435,15 @@ impl Db {
             )?;
         }
         tx.execute("DELETE FROM live_relink WHERE track_id=?1", [from])?;
+        // A row that only existed to hold this favourite has nothing left to hold.
+        let from_is_user_row: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tracks WHERE id=?1 AND source_id LIKE 'user:%')",
+            [from],
+            |r| r.get(0),
+        )?;
+        if from_is_user_row {
+            delete_track(&tx, fts, from)?;
+        }
         tx.commit()
     }
 
@@ -1272,7 +1477,11 @@ impl Db {
     }
 
     /// Set or clear (None) the listener's own end mark for a song.
-    pub fn set_manual_end(&self, track_id: i64, end_sec: Option<i64>) -> Result<(), rusqlite::Error> {
+    pub fn set_manual_end(
+        &self,
+        track_id: i64,
+        end_sec: Option<i64>,
+    ) -> Result<(), rusqlite::Error> {
         self.conn.execute(
             "INSERT INTO track_ends (track_id, manual_end_sec) VALUES (?1, ?2)
              ON CONFLICT(track_id) DO UPDATE SET manual_end_sec=?2",
@@ -1342,19 +1551,106 @@ impl Db {
             .unwrap_or(true))
     }
 
+    /// Returns whether the item is a favourite now. A track that no longer exists cannot
+    /// become one, and a listener-owned row goes away with its star: the star was the only
+    /// reason it was there.
     pub fn toggle_favourite(&self, kind: &str, ref_id: &str) -> Result<bool, rusqlite::Error> {
-        let removed = self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let removed = tx.execute(
             "DELETE FROM favourites WHERE kind=?1 AND ref_id=?2",
             params![kind, ref_id],
         )?;
-        if removed > 0 {
-            return Ok(false);
+        let favourite = if removed > 0 {
+            let user_row: Option<i64> = if kind == "track" {
+                tx.query_row(
+                    "SELECT id FROM tracks WHERE CAST(id AS TEXT)=?1 AND source_id LIKE 'user:%'",
+                    [ref_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+            } else {
+                None
+            };
+            if let Some(id) = user_row {
+                delete_track(&tx, self.fts, id)?;
+            }
+            false
+        } else {
+            tx.execute(
+                "INSERT INTO favourites (kind, ref_id, added_at)
+                 SELECT ?1, ?2, ?3
+                 WHERE ?1 <> 'track' OR EXISTS(SELECT 1 FROM tracks WHERE id=CAST(?2 AS INTEGER))",
+                params![kind, ref_id, Self::now()],
+            )? > 0
+        };
+        tx.commit()?;
+        Ok(favourite)
+    }
+
+    /// Save a point in an episode as a favourite of its own, for broadcasts with no
+    /// playlist to star a song in. It is a listener-owned track row, so everything a
+    /// favourite song can do (queue, start and end marks, export) works on it too.
+    /// Returns the row's id; pressing twice at one spot returns the first one.
+    pub fn save_moment(&self, episode_id: i64, start_sec: i64) -> Result<i64, rusqlite::Error> {
+        let tx = self.conn.unchecked_transaction()?;
+        let nearby: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM tracks
+                 WHERE episode_id=?1 AND source_id LIKE 'user:moment-%'
+                   AND ABS(start_sec - ?2) < ?3
+                 ORDER BY ABS(start_sec - ?2) LIMIT 1",
+                params![episode_id, start_sec, MOMENT_GAP_SEC],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = nearby {
+            return Ok(id);
         }
-        self.conn.execute(
-            "INSERT INTO favourites (kind, ref_id, added_at) VALUES (?1, ?2, ?3)",
-            params![kind, ref_id, Self::now()],
+        tx.execute(
+            "INSERT INTO tracks (episode_id, seq, start_sec, source_id) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                episode_id,
+                USER_SEQ + start_sec,
+                start_sec,
+                format!("{USER_ROW}moment-{start_sec}")
+            ],
         )?;
-        Ok(true)
+        let id = tx.last_insert_rowid();
+        if self.fts {
+            index_track(&tx, id)?;
+        }
+        tx.execute(
+            "INSERT INTO favourites (kind, ref_id, added_at) VALUES ('track', ?1, ?2)",
+            params![id.to_string(), Self::now()],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Name a listener-owned row. Returns false for a playlist row, whose names are WFMU's.
+    /// A new name makes the length lookup worth another try.
+    pub fn name_moment(
+        &self,
+        track_id: i64,
+        artist: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<bool, rusqlite::Error> {
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE tracks SET artist=?2, title=?3 WHERE id=?1 AND source_id LIKE 'user:%'",
+            params![track_id, artist, title],
+        )?;
+        if changed > 0 {
+            tx.execute(
+                "UPDATE track_ends SET length_sec=NULL, mbid=NULL, checked_at=NULL WHERE track_id=?1",
+                [track_id],
+            )?;
+            if self.fts {
+                index_track(&tx, track_id)?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed > 0)
     }
 
     pub fn record_listen(
@@ -1363,7 +1659,7 @@ impl Db {
         episode_id: i64,
         seconds: i64,
         completed: bool,
-        position: i64,
+        position: Option<i64>,
         duration: i64,
     ) -> Result<(), rusqlite::Error> {
         self.conn.execute(
@@ -1378,6 +1674,11 @@ impl Db {
                 completed as i64
             ],
         )?;
+        // One favourite song out of a broadcast says nothing about how far into the
+        // broadcast the listener is, so it leaves the resume marker alone.
+        let Some(position) = position else {
+            return Ok(());
+        };
         // Remember where the listener left off (for the resume marker and progress bar).
         // Only advance duration when we actually know it; never clear a completed flag.
         self.conn.execute(
@@ -1450,26 +1751,33 @@ impl Db {
             .optional()
     }
 
-    pub fn remove_download(&self, episode_id: i64) -> Result<Option<String>, rusqlite::Error> {
-        let path: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT path FROM downloads WHERE episode_id=?1",
-                [episode_id],
-                |r| r.get(0),
-            )
-            .ok();
+    pub fn remove_download(&self, episode_id: i64) -> Result<(), rusqlite::Error> {
+        self.conn
+            .execute("DELETE FROM downloads WHERE episode_id=?1", [episode_id])?;
+        Ok(())
+    }
+
+    /// A download still marked as running when the app starts was cut off by the last exit.
+    pub fn fail_interrupted_downloads(&self) -> Result<(), rusqlite::Error> {
         self.conn.execute(
-            "DELETE FROM downloads WHERE episode_id=?1",
-            params![episode_id],
+            "UPDATE downloads SET status='error' WHERE status='downloading'",
+            [],
         )?;
-        Ok(path)
+        Ok(())
+    }
+
+    /// A show's name, synthetic live stations included.
+    pub fn show_name(&self, id: &str) -> Result<Option<String>, rusqlite::Error> {
+        self.conn
+            .query_row("SELECT name FROM shows WHERE id=?1", [id], |r| r.get(0))
+            .optional()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Db, TrackSyncMode};
+    use crate::test_rng::Rng;
     use crate::wfmu::{ParsedEpisode, ParsedRecentTrack, ParsedTrack};
     use rusqlite::{params, Connection};
 
@@ -1753,7 +2061,8 @@ mod tests {
             .unwrap();
         let ids: Vec<i64> = db.list_tracks(1).unwrap().iter().map(|t| t.id).collect();
         db.set_manual_end(ids[0], Some(190)).unwrap();
-        db.set_track_length(ids[0], Some(185), Some("mb"), 1).unwrap();
+        db.set_track_length(ids[0], Some(185), Some("mb"), 1)
+            .unwrap();
         db.set_manual_end(ids[1], Some(400)).unwrap();
         db.set_manual_start(ids[1], Some(210)).unwrap();
 
@@ -1808,10 +2117,18 @@ mod tests {
             Db::now()
         ));
         let mut db = Db::open(&path).expect("open relink test db");
-        db.upsert_show("live-drummer", "Drummer", None, true).unwrap();
-        db.upsert_show("WA", "Wake", None, false).unwrap();
-        db.upsert_episode(-5, "live-drummer", Some("2026-07-23"), Some("Live history"), None, None)
+        db.upsert_show("live-drummer", "Drummer", None, true)
             .unwrap();
+        db.upsert_show("WA", "Wake", None, false).unwrap();
+        db.upsert_episode(
+            -5,
+            "live-drummer",
+            Some("2026-07-23"),
+            Some("Live history"),
+            None,
+            None,
+        )
+        .unwrap();
         db.upsert_episode(166690, "WA", Some("July 23, 2026"), None, Some(9), None)
             .unwrap();
         let song = |start: Option<i64>| ParsedTrack {
@@ -1822,8 +2139,10 @@ mod tests {
             comments: None,
             start_sec: start,
         };
-        db.sync_tracks(-5, &[song(None)], TrackSyncMode::Snapshot).unwrap();
-        db.sync_tracks(166690, &[song(None)], TrackSyncMode::Snapshot).unwrap();
+        db.sync_tracks(-5, &[song(None)], TrackSyncMode::Snapshot)
+            .unwrap();
+        db.sync_tracks(166690, &[song(None)], TrackSyncMode::Snapshot)
+            .unwrap();
         let live = db.list_tracks(-5).unwrap()[0].id;
         let archived = db.list_tracks(166690).unwrap()[0].id;
         db.toggle_favourite("track", &live.to_string()).unwrap();
@@ -1832,7 +2151,7 @@ mod tests {
         let pending = db.unplayable_favourites().unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].air_date_iso.as_deref(), Some("2026-07-23"));
-        assert_eq!(db.real_episodes_on("2026-07-23", -5).unwrap(), vec![(166690, true)]);
+        assert_eq!(db.real_episodes_on("2026-07-23", -5).unwrap(), vec![166690]);
 
         db.move_track_favourite(live, archived).unwrap();
         assert!(db.unplayable_favourites().unwrap().is_empty());
@@ -1843,6 +2162,259 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// WFMU edits playlists while a show is on: rows are inserted, removed, moved, and
+    /// corrected. A favourite has to stay on the song it was given to through all of it,
+    /// and so do the listener's marks and saved moments. `comments` carries the true
+    /// identity of each song, which the sync never looks at.
+    fn fuzz_snapshot_sync(seed: u64) -> Result<(), String> {
+        let mut rng = Rng::new(seed);
+        let mut db = Db::open(std::path::Path::new(":memory:")).map_err(|e| e.to_string())?;
+        db.upsert_show("FZ", "Fuzz", None, true).unwrap();
+        db.upsert_episode(1, "FZ", None, None, Some(1), None)
+            .unwrap();
+        let word = |rng: &mut Rng| -> String {
+            (0..8 + rng.below(6))
+                .map(|_| (b'a' + rng.below(26) as u8) as char)
+                .collect()
+        };
+        let pool: Vec<String> = (0..3).map(|_| word(&mut rng)).collect();
+        let mut uid = 0;
+        let mut fresh = |rng: &mut Rng| {
+            uid += 1;
+            // A small pool of names, so the same song or artist can appear twice.
+            let name = |rng: &mut Rng| {
+                if rng.chance(25) {
+                    pool[rng.below(3)].clone()
+                } else {
+                    word(rng)
+                }
+            };
+            ParsedTrack {
+                artist: Some(name(rng)),
+                title: rng.chance(92).then(|| name(rng)),
+                album: rng.chance(30).then(|| word(rng)),
+                label: None,
+                comments: Some(format!("#{uid}")),
+                start_sec: None,
+            }
+        };
+        let mut playlist: Vec<ParsedTrack> = Vec::new();
+        for _ in 0..rng.below(12) + 1 {
+            playlist.push(fresh(&mut rng));
+        }
+        db.sync_tracks(1, &playlist, TrackSyncMode::Snapshot)
+            .unwrap();
+
+        // Favourite row id, the names it has now, and the listener's start mark.
+        let mut starred: Vec<(i64, Option<String>, Option<String>, i64)> = Vec::new();
+        let mut moments: Vec<(i64, i64)> = Vec::new();
+        for step in 0..12 {
+            let rows = db.list_tracks(1).unwrap();
+            let songs: Vec<_> = rows.iter().filter(|r| r.comments.is_some()).collect();
+            if rng.chance(60) {
+                let row = songs[rng.below(songs.len())];
+                if !row.favourite {
+                    let mark = rng.below(9_000) as i64;
+                    assert!(db.toggle_favourite("track", &row.id.to_string()).unwrap());
+                    db.set_manual_start(row.id, Some(mark)).unwrap();
+                    starred.push((row.id, row.artist.clone(), row.title.clone(), mark));
+                }
+            }
+            if rng.chance(25) {
+                let at = rng.below(9_000) as i64;
+                let id = db.save_moment(1, at).unwrap();
+                if !moments.iter().any(|(known, _)| *known == id) {
+                    moments.push((id, at));
+                }
+            }
+            if rng.chance(10) && !moments.is_empty() {
+                let (id, _) = moments.remove(rng.below(moments.len()));
+                assert!(!db.toggle_favourite("track", &id.to_string()).unwrap());
+            }
+            // One edit between two reloads, or none, or the times filled in.
+            match rng.below(6) {
+                0 | 1 => {
+                    let at = rng.below(playlist.len() + 1);
+                    let song = fresh(&mut rng);
+                    playlist.insert(at, song);
+                }
+                2 if playlist.len() > 1 => {
+                    playlist.remove(rng.below(playlist.len()));
+                }
+                3 => {
+                    let song = playlist.remove(rng.below(playlist.len()));
+                    playlist.insert(rng.below(playlist.len() + 1), song);
+                }
+                4 => {
+                    // A typo corrected in place, on a song whose names are unique.
+                    let at = rng.below(playlist.len());
+                    let (artist, title) = (playlist[at].artist.clone(), playlist[at].title.clone());
+                    let twins = playlist
+                        .iter()
+                        .filter(|t| t.artist == artist && t.title == title)
+                        .count();
+                    if twins == 1 {
+                        let fixed = artist.clone().map(|mut a| {
+                            a.replace_range(1..2, "0");
+                            a
+                        });
+                        playlist[at].artist = fixed.clone();
+                        for star in &mut starred {
+                            if star.1 == artist && star.2 == title {
+                                star.1 = fixed.clone();
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    for (at, song) in playlist.iter_mut().enumerate() {
+                        song.start_sec = Some(at as i64 * 200);
+                    }
+                }
+            }
+            if rng.chance(5) {
+                db.sync_tracks(1, &[], TrackSyncMode::Snapshot).unwrap();
+            }
+            db.sync_tracks(1, &playlist, TrackSyncMode::Snapshot)
+                .unwrap();
+
+            let fail = |what: String| Err(format!("seed {seed} step {step}: {what}"));
+            let rows = db.list_tracks(1).unwrap();
+            for (id, artist, title, mark) in &starred {
+                let Some(row) = rows.iter().find(|r| r.id == *id) else {
+                    return fail(format!("favourite {artist:?} / {title:?} lost its row"));
+                };
+                if row.artist != *artist || row.title != *title {
+                    return fail(format!(
+                        "favourite {artist:?} / {title:?} now is {:?} / {:?}",
+                        row.artist, row.title
+                    ));
+                }
+                if !row.favourite || row.manual_start_sec != Some(*mark) {
+                    return fail(format!("{artist:?} / {title:?} lost its star or its mark"));
+                }
+            }
+            for (id, at) in &moments {
+                if !rows
+                    .iter()
+                    .any(|r| r.id == *id && r.start_sec == Some(*at) && r.favourite)
+                {
+                    return fail(format!("moment at {at} is gone"));
+                }
+            }
+            // The playlist part of the list is the page, row for row.
+            let own = |t: &&crate::db::Track| {
+                t.source_id
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with(super::USER_ROW))
+            };
+            let shown: Vec<_> = rows.iter().filter(|t| !own(t)).collect();
+            let matches = shown.len() == playlist.len()
+                && shown
+                    .iter()
+                    .zip(&playlist)
+                    .enumerate()
+                    .all(|(at, (row, song))| {
+                        row.seq == at as i64
+                            && row.artist == song.artist
+                            && row.title == song.title
+                            && row.album == song.album
+                            && row.comments == song.comments
+                            && row.start_sec == song.start_sec
+                    });
+            if !matches {
+                return fail("the stored playlist differs from the page".into());
+            }
+            if db.get_episode(1).unwrap().track_count != playlist.len() as i64 {
+                return fail("track_count counts more than the playlist".into());
+            }
+            let count = |sql: &str| -> i64 { db.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+            let orphans = count(
+                "SELECT (SELECT COUNT(*) FROM favourites WHERE kind='track'
+                         AND CAST(ref_id AS INTEGER) NOT IN (SELECT id FROM tracks))
+                      + (SELECT COUNT(*) FROM track_ends WHERE track_id NOT IN (SELECT id FROM tracks))",
+            );
+            if orphans != 0 {
+                return fail(format!("{orphans} orphan rows"));
+            }
+            let unindexed = count(
+                "SELECT (SELECT COUNT(*) FROM tracks t WHERE NOT EXISTS(
+                             SELECT 1 FROM tracks_fts f WHERE f.track_id=CAST(t.id AS TEXT)
+                             AND f.artist IS t.artist AND f.title IS t.title AND f.album IS t.album))
+                      + ABS((SELECT COUNT(*) FROM tracks_fts) - (SELECT COUNT(*) FROM tracks))",
+            );
+            if unindexed != 0 {
+                return fail(format!("{unindexed} rows with a stale search entry"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn favourites_stay_on_their_song_through_playlist_edits_0() {
+        crate::test_rng::check(0, 75, fuzz_snapshot_sync);
+    }
+    #[test]
+    fn favourites_stay_on_their_song_through_playlist_edits_1() {
+        crate::test_rng::check(1, 75, fuzz_snapshot_sync);
+    }
+    #[test]
+    fn favourites_stay_on_their_song_through_playlist_edits_2() {
+        crate::test_rng::check(2, 75, fuzz_snapshot_sync);
+    }
+    #[test]
+    fn favourites_stay_on_their_song_through_playlist_edits_3() {
+        crate::test_rng::check(3, 75, fuzz_snapshot_sync);
+    }
+
+    #[test]
+    fn moments_are_favourites_of_their_own() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        db.upsert_show("DX", "Dave Emory", None, false).unwrap();
+        db.upsert_episode(1, "DX", None, None, Some(1), None)
+            .unwrap();
+
+        let first = db.save_moment(1, 600).unwrap();
+        // A second press at the same spot is the same moment.
+        assert_eq!(db.save_moment(1, 603).unwrap(), first);
+        let second = db.save_moment(1, 1_800).unwrap();
+        let rows = db.list_tracks(1).unwrap();
+        assert_eq!(
+            rows.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![first, second]
+        );
+        assert!(rows.iter().all(|t| t.favourite));
+        // They are not a playlist.
+        assert_eq!(db.get_episode(1).unwrap().track_count, 0);
+
+        assert!(db
+            .name_moment(first, Some("Dave Emory"), Some("On Gehlen"))
+            .unwrap());
+        assert_eq!(
+            db.list_tracks(1).unwrap()[0].title.as_deref(),
+            Some("On Gehlen")
+        );
+
+        // Taking the star away takes the moment away, and it cannot come back by id.
+        assert!(!db.toggle_favourite("track", &first.to_string()).unwrap());
+        assert_eq!(db.list_tracks(1).unwrap().len(), 1);
+        assert!(!db.toggle_favourite("track", &first.to_string()).unwrap());
+    }
+
+    #[test]
+    fn one_song_of_a_broadcast_leaves_its_resume_marker_alone() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        db.upsert_show("WA", "Wake", None, false).unwrap();
+        db.upsert_episode(1, "WA", None, None, Some(1), None)
+            .unwrap();
+        db.record_listen("a", 1, 60, false, Some(1_200), 7_200)
+            .unwrap();
+        db.record_listen("b", 1, 180, false, None, 7_200).unwrap();
+        let episode = db.get_episode(1).unwrap();
+        assert_eq!(episode.resume_sec, Some(1_200));
+        assert!(!episode.completed);
     }
 
     #[test]
@@ -1900,7 +2472,7 @@ mod tests {
         .unwrap();
         assert_eq!(db.list_tracks(observed_episode).unwrap().len(), 1);
 
-        db.record_listen("live-session", observed_episode, 42, false, 0, 0)
+        db.record_listen("live-session", observed_episode, 42, false, Some(0), 0)
             .unwrap();
         let attribution: (i64, i64) = db
             .conn

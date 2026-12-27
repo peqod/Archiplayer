@@ -6,13 +6,24 @@
 import type { Episode, Show, Track } from "$lib/api";
 import { toast } from "$lib/toaster.svelte";
 
-export function wfmuShowUrl(id: string): string {
+// Station pages behind the synthetic `live-*` shows, which have no playlist page.
+const STATION_PAGES: Record<string, string> = {
+  "live-drummer": "drummer",
+  "live-rocknsoul": "rocknsoulradio",
+  "live-sheena": "sheena",
+};
+
+function wfmuShowUrl(id: string): string {
+  if (id.startsWith("live-")) return "https://wfmu.org/" + (STATION_PAGES[id] ?? "");
   return "https://wfmu.org/playlists/" + id;
 }
 
 // WFMU playlist pages are keyed by the episode (playlist) id — the same id the backend
 // uses to fetch a playlist — not by archive_id (which keys the archive audio player).
-export function wfmuEpisodeUrl(episodeId: number): string {
+// A live stream's own episodes (negative ids) exist only in this app, so those fall back
+// to the show.
+export function wfmuEpisodeUrl(episodeId: number, showId: string): string {
+  if (episodeId < 0) return wfmuShowUrl(showId);
   return "https://wfmu.org/playlists/shows/" + episodeId;
 }
 
@@ -22,7 +33,7 @@ interface ShareData {
   url?: string;
 }
 
-export async function shareContent(data: ShareData): Promise<void> {
+async function shareContent(data: ShareData): Promise<void> {
   if (
     typeof navigator.share === "function" &&
     (!navigator.canShare || navigator.canShare(data))
@@ -64,6 +75,7 @@ export function shareShow(show: Show): Promise<void> {
 }
 
 export function shareEpisodeRef(
+  showId: string,
   showName: string,
   episodeId: number,
   airDate: string | null,
@@ -72,12 +84,12 @@ export function shareEpisodeRef(
   return shareContent({
     title: showName,
     text: `${showName} — ${airDate ?? ""}${title ? " · " + title : ""}`,
-    url: wfmuEpisodeUrl(episodeId),
+    url: wfmuEpisodeUrl(episodeId, showId),
   });
 }
 
 export function shareEpisode(showName: string, ep: Episode): Promise<void> {
-  return shareEpisodeRef(showName, ep.id, ep.air_date, ep.title);
+  return shareEpisodeRef(ep.show_id, showName, ep.id, ep.air_date, ep.title);
 }
 
 export function shareTrackRef(

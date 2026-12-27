@@ -23,7 +23,9 @@
   import MarqueeText from "$lib/MarqueeText.svelte";
   import SongRangeBar from "$lib/SongRangeBar.svelte";
   import { runLiveRelink } from "$lib/live-relink.svelte";
-  import { MIN_SONG_SEC } from "$lib/track-playback";
+  import { MIN_SONG_SEC, songLabel } from "$lib/track-playback";
+  import { toggleFavourite } from "$lib/library-events";
+  import { openShow } from "$lib/show-link";
   import { playGlyph } from "$lib/play-icon";
   import Toast from "$lib/Toast.svelte";
   import { page } from "$app/stores";
@@ -416,51 +418,52 @@
   // right from the first frame instead of after the playlist fetch lands a second later.
   const nowPlayingSong = $derived(currentTrack ?? player.current?.song ?? null);
 
-  async function bookmarkShow() {
-    const ep = player.current?.episode;
-    if (!ep) return;
+  // Archive or live, whichever is on.
+  const playingEpisode = $derived(player.current?.episode ?? player.liveEpisode?.episode ?? null);
+
+  async function favEpisode() {
+    if (!playingEpisode) return;
     try {
-      const fav = await api.toggleFavourite("episode", String(ep.id));
-      player.setEpisodeFavourite(fav);
+      await toggleFavourite("episode", String(playingEpisode.id));
     } catch (e) {
       reportError(e, (m) => (favError = m));
     }
   }
 
-  async function bookmarkSong() {
-    const t = currentTrack;
-    if (!t) return;
+  // The star is for the song that is on. Where no playlist can name one, it saves the
+  // moment instead, so a talk show or a lost playlist can still be marked.
+  async function favSong() {
     try {
-      const fav = await api.toggleFavourite("track", String(t.id));
-      // A song with no playlist time starts where the listener starred it.
-      const at = fav ? player.starStartFor(t) : null;
-      if (at !== null) await player.setSongStart(t.id, at);
-      player.setTrackFavourite(t.id, fav);
+      if (currentTrack) {
+        await player.toggleSongFavourite(currentTrack);
+        return;
+      }
+      const moment = await player.saveMoment();
+      if (moment) toast(`Moment saved at ${fmtTime(moment.start_sec ?? 0)}. See Profile, Songs.`, 3200);
     } catch (e) {
       reportError(e, (m) => (favError = m));
     }
   }
 
-  async function bookmarkLiveEpisode() {
-    const ep = player.liveEpisode?.episode;
-    if (!ep) return;
-    try {
-      const fav = await api.toggleFavourite("episode", String(ep.id));
-      player.setLiveEpisodeFavourite(fav);
-    } catch (e) {
-      reportError(e, (m) => (favError = m));
-    }
-  }
+  const songStarLabel = $derived(
+    currentTrack
+      ? currentTrack.favourite
+        ? "Remove song from favourites"
+        : "Star this song"
+      : player.canSaveMoment
+        ? "Save this moment"
+        : "No song info yet",
+  );
 
-  async function bookmarkLiveSong() {
-    const t = currentTrack;
-    if (!t) return;
-    try {
-      const fav = await api.toggleFavourite("track", String(t.id));
-      player.setTrackFavourite(t.id, fav);
-    } catch (e) {
-      reportError(e, (m) => (favError = m));
-    }
+  // The show page, with the playlist open on what is playing.
+  function openPlaying() {
+    const episode = player.current?.episode;
+    if (!episode) return;
+    if (collapsed) void toggleCollapse();
+    void openShow(episode.show_id, {
+      episodeId: episode.id,
+      trackId: currentTrack?.id ?? player.current?.song?.id,
+    });
   }
 
   // Only a queued song has an end to mark: in a whole episode the playlist decides.
@@ -549,11 +552,10 @@
     "prev-episode": () => void player.prevEpisode(),
     "next-episode": () => void player.nextEpisode(),
     mute: () => player.toggleMute(),
-    // Live has its own favourite targets, so one binding covers both modes.
-    "fav-song": () => void (player.live ? bookmarkLiveSong() : bookmarkSong()),
+    "fav-song": () => void favSong(),
     "mark-end": () => void markSongEnd(),
     "edit-range": () => toggleRangeEdit(),
-    "save-show": () => void (player.live ? bookmarkLiveEpisode() : bookmarkShow()),
+    "save-show": () => void favEpisode(),
     random: () => void feelingLucky(),
   };
 
@@ -630,8 +632,9 @@
     if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
     const ms = navigator.mediaSession;
     const bound: [MediaSessionAction, MediaSessionActionHandler][] = [
-      ["play", () => player.toggle()],
-      ["pause", () => player.toggle()],
+      // The OS names the state it wants, so a repeated "play" must not pause.
+      ["play", () => { if (!player.playing) player.toggle(); }],
+      ["pause", () => { if (player.playing) player.toggle(); }],
       ["stop", () => player.stop()],
       ["previoustrack", () => player.prevTrack()],
       ["nexttrack", () => player.nextTrack()],
@@ -766,7 +769,7 @@
           <button
             class="pfav"
             class:on={player.current.episode.favourite}
-            onclick={bookmarkShow}
+            onclick={favEpisode}
             aria-label={player.current.episode.favourite ? "Remove episode from favourites" : "Save this episode"}
             aria-pressed={player.current.episode.favourite}
             title="Save this episode"
@@ -774,6 +777,7 @@
           <MarqueeText
             text={player.current.showName}
             href={"/show/" + player.current.episode.show_id}
+            onfollow={openPlaying}
           />
           <span class="p-date">{player.current.episode.air_date ?? ""}</span>
           {#if player.queue.length > 1}
@@ -784,11 +788,11 @@
           <button
             class="pfav"
             class:on={currentTrack?.favourite}
-            onclick={bookmarkSong}
-            disabled={!currentTrack}
-            aria-label={currentTrack?.favourite ? "Remove song from favourites" : "Star this song"}
+            onclick={favSong}
+            disabled={!currentTrack && !player.canSaveMoment}
+            aria-label={songStarLabel}
             aria-pressed={currentTrack?.favourite ?? false}
-            title={currentTrack ? "Star this song" : "No song info yet"}
+            title={songStarLabel}
           ><Icon name="star" filled={currentTrack?.favourite ?? false} /></button>
           {#if rangeEdit}
             <span class="range-edit">
@@ -801,7 +805,7 @@
           {:else}
             <MarqueeText
               text={nowPlayingSong
-                ? `♪ ${nowPlayingSong.artist ?? "?"} — ${nowPlayingSong.title ?? "?"}`
+                ? `♪ ${songLabel(nowPlayingSong, " — ")}`
                 : player.error ?? player.current.episode.title ?? ""}
               tone={!nowPlayingSong && player.error ? "danger" : "default"}
             />
@@ -895,7 +899,7 @@
           <button
             class="pfav"
             class:on={player.liveEpisode?.episode.favourite}
-            onclick={bookmarkLiveEpisode}
+            onclick={favEpisode}
             disabled={!player.liveEpisode}
             aria-label={player.liveEpisode?.episode.favourite ? "Remove live episode from favourites" : "Save this live episode"}
             aria-pressed={player.liveEpisode?.episode.favourite ?? false}
@@ -911,7 +915,7 @@
           <button
             class="pfav"
             class:on={currentTrack?.favourite}
-            onclick={bookmarkLiveSong}
+            onclick={favSong}
             disabled={!currentTrack}
             aria-label={currentTrack?.favourite ? "Remove live song from favourites" : "Star this live song"}
             aria-pressed={currentTrack?.favourite ?? false}
@@ -919,7 +923,7 @@
           ><Icon name="star" filled={currentTrack?.favourite ?? false} /></button>
           <MarqueeText
             text={currentTrack
-              ? `♪ ${currentTrack.artist ?? "?"} — ${currentTrack.title ?? "?"}`
+              ? `♪ ${songLabel(currentTrack, " — ")}`
               : player.liveSong
                 ? `♪ ${player.liveSong.artist ?? "?"} — ${player.liveSong.title ?? "?"}`
                 : player.error ?? player.livePlaylistError ?? player.live.tagline}

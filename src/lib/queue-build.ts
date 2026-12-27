@@ -1,4 +1,6 @@
 import type { Episode } from "$lib/api";
+// With its extension, so the node tests can load this module directly.
+import { canPlayFavouriteSong, effectiveStart } from "./track-playback.ts";
 
 /**
  * The player's queue is a list of things to play in order. An entry is either a whole
@@ -152,9 +154,7 @@ export interface EpisodeQueueRow {
 }
 
 function playableSong(row: SongQueueRow): boolean {
-  // Same rule as `canPlayFavouriteSong`; kept local so the node tests load this module
-  // without a `$lib` value import.
-  return row.episode !== null && row.episode.has_audio;
+  return row.episode !== null && canPlayFavouriteSong(row.episode.has_audio);
 }
 
 /**
@@ -169,14 +169,7 @@ export function songQueueFrom(rows: SongQueueRow[], fromId: number): QueueItem[]
   const out: QueueItem[] = [];
   for (const row of rows.slice(at)) {
     if (!playableSong(row)) continue;
-    // Same order as `effectiveStart`: the listener's start, the timecode, then 0.
-    const manual = row.manualStartSec ?? null;
-    const start =
-      manual !== null && manual >= 0
-        ? { sec: manual, known: true }
-        : row.startSec !== null
-          ? { sec: row.startSec, known: true }
-          : { sec: 0, known: false };
+    const start = effectiveStart(row.startSec, row.manualStartSec);
     out.push({
       episode: row.episode as Episode,
       showName: row.showName,

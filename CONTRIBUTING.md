@@ -26,6 +26,10 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked
 On Windows, dot-source `. .\build-env.ps1` before the Cargo commands so they use
 the required MSVC toolchain and SDK environment.
 
+Both suites include fuzz tests: a short round with fixed seeds, so a failure can be replayed.
+Set `ARCHIPLAYER_FUZZ_SEEDS` to the number of seeds for a deeper round (per shard in Rust), for
+example `600`, after a change to the player, the playlist sync or a parser.
+
 The live smoke test is ignored by default because it performs network requests. Only run it when working on the WFMU integration, and do not loop it.
 
 ## Pull requests

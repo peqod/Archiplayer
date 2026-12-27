@@ -30,11 +30,23 @@ import {
 import { shouldRetryStaleSource, staleResumeAt } from "./stale-source";
 import {
   MIN_SONG_SEC,
+  applyToTracks,
   effectiveStart,
+  isOwnRow,
+  nextMarkSec,
+  prevMarkSec,
   songEnd,
+  trackIndexAt,
   trackMarkSeconds,
   type SongEndSource,
 } from "./track-playback";
+import {
+  change,
+  loadPlaylist,
+  onLibraryChange,
+  toggleFavourite,
+  type LibraryChange,
+} from "./library-events";
 import { normalizeVolume } from "./volume";
 import { friendlyError } from "./errors";
 
@@ -86,6 +98,9 @@ class Player {
   private livePlaylistLoads = new Map<number, Promise<PlaylistPayload>>();
   private transitions = new PlaybackTransitions();
   tracks = $state<Track[]>([]);
+  // Whether `tracks` speaks for the current archive episode yet. An empty list means "no
+  // playlist" only once this is "ready".
+  private playlistState = $state<"loading" | "ready" | "failed">("loading");
   playing = $state(false);
   loading = $state(false);
   currentTime = $state(0);
@@ -108,6 +123,8 @@ class Player {
   // listen-session bookkeeping
   private sessionId: string | null = null;
   private sessionEpisode: Episode | null = null;
+  // Opened by a song queue: its position is one song's, not how far the listener got.
+  private sessionOfSongs = false;
   private sessionSeconds = 0;
   private tickAccum = 0;
   private lastTickTime = 0;
@@ -142,20 +159,21 @@ class Player {
 
   /**
    * Show-relative end of the current song entry and where it came from (see `songEnd`).
-   * Null outside song mode. Also null during a transition (`loadCurrent` empties
-   * `tracks`), so the boundary check below stays inert until the new playlist is in and
-   * `offset` belongs to the new file.
+   * Null outside song mode. Also null while the playlist loads, so the boundary check
+   * below stays inert until it is in and `offset` belongs to the new file. A playlist that
+   * cannot load still leaves the listener's mark and the song's length to stop at.
    */
   songEndInfo = $derived.by((): { endSec: number | null; source: SongEndSource } | null => {
     const song = this.current?.song;
-    if (this.live || !song || !this.tracks.length) return null;
+    if (this.live || !song || this.playlistState === "loading") return null;
     const row = this.tracks.find((t) => t.id === song.id);
     const manual =
       song.id in this.manualEnds
         ? this.manualEnds[song.id]
         : (row?.manual_end_sec ?? song.manualEndSec);
     const length = this.songLengths[song.id] ?? row?.length_sec ?? song.lengthSec;
-    return songEnd(this.tracks, song.startSec, manual, length, song.startKnown ?? true);
+    const playlist = this.tracks.filter((t) => !isOwnRow(t));
+    return songEnd(playlist, song.startSec, manual, length, song.startKnown ?? true);
   });
 
   /**
@@ -172,14 +190,9 @@ class Player {
 
   private episodeIds = $derived(this.queue.map((item) => item.episode.id));
 
-  canPrevTrack = $derived(
-    this.songMode ? this.queue.length > 0 : this.tracks.length > 0,
-  );
-  canNextTrack = $derived(
-    this.songMode
-      ? nextQueueIndex(this.queueIndex, this.queue.length, this.repeat) >= 0
-      : this.tracks.length > 0,
-  );
+  /** Position on the show's own clock, the one playlist times use. */
+  showTime = $derived(this.currentTime - this.offset);
+
   canPrevEpisode = $derived(!!this.current);
   canNextEpisode = $derived(
     this.songMode
@@ -190,29 +203,75 @@ class Player {
   currentTrackIndex = $derived.by(() => {
     if (!this.tracks.length) return -1;
     if (this.live) return this.liveTrackIndex;
-    // Track timestamps are show-relative; compare against show time (audio − offset).
-    const showTime = this.currentTime - this.offset;
-    // A queued song with no playlist timecode (its start is the star moment, a mark of
-    // the listener's own, or 0:00) is the current song for as long as its entry plays:
-    // the timecodes cannot place it.
+    // The queue entry says which song this is. Its timecode cannot: an untimed song has
+    // none, and the listener's own range may begin before it or run past the next one.
     const song = this.current?.song;
     if (song) {
       const at = this.tracks.findIndex((t) => t.id === song.id);
-      if (at >= 0 && this.tracks[at].start_sec === null) return at;
+      const row = this.tracks[at];
+      const untimed = row && (row.start_sec === null || isOwnRow(row));
+      if (row && (untimed || this.showTime >= song.startSec - 1)) return at;
     }
-    let idx = -1;
-    for (let i = 0; i < this.tracks.length; i++) {
-      const s = this.tracks[i].start_sec;
-      if (s !== null && s <= showTime) idx = i;
-    }
-    return idx;
+    return trackIndexAt(this.tracks, this.showTime);
   });
+
+  /**
+   * The song that is on, for the lists that mark it. A queue entry knows it before its
+   * audio and playlist have loaded; without one, the position in the episode decides.
+   */
+  playingTrackId = $derived(
+    this.current?.song?.id ?? this.tracks[this.currentTrackIndex]?.id ?? null,
+  );
+
+  /**
+   * Whether the playhead can be saved as a moment: an archive episode plays, and its
+   * playlist is known to name no song here because it is missing or has no times.
+   */
+  canSaveMoment = $derived(
+    !this.live &&
+      !!this.current &&
+      !this.songMode &&
+      this.playlistState === "ready" &&
+      this.duration > 0 &&
+      !this.tracks.some((t) => t.start_sec !== null && !isOwnRow(t)),
+  );
 
   // Audio-time positions of the playlist entries the scrubber marks. Live has no
   // seekable timeline, so it never marks.
   trackMarks = $derived(
     this.live ? [] : trackMarkSeconds(this.tracks, this.offset, this.duration),
   );
+
+  canPrevTrack = $derived(this.songMode ? this.queue.length > 0 : this.trackMarks.length > 0);
+  canNextTrack = $derived(
+    this.songMode
+      ? nextQueueIndex(this.queueIndex, this.queue.length, this.repeat) >= 0
+      : !this.live && nextMarkSec(this.tracks, this.showTime) !== null,
+  );
+  constructor() {
+    onLibraryChange((change) => this.applyChange(change));
+  }
+
+  /** Follow a change made anywhere in the app, this player included. */
+  private applyChange(event: LibraryChange) {
+    const episode = this.current?.episode ?? this.liveEpisode?.episode;
+    if (episode) this.tracks = applyToTracks(this.tracks, episode.id, event);
+    if (event.type === "favourite" && event.kind === "episode") {
+      const same = (e: Episode) => String(e.id) === event.refId;
+      for (const item of this.queue) {
+        if (same(item.episode)) item.episode.favourite = event.favourite;
+      }
+      if (this.liveEpisode && same(this.liveEpisode.episode)) {
+        this.liveEpisode.episode.favourite = event.favourite;
+      }
+    }
+    if (event.type === "marks") {
+      if (event.startSec !== undefined) this.applySongStart(event.trackId, event.startSec);
+      if (event.endSec !== undefined) {
+        this.manualEnds = { ...this.manualEnds, [event.trackId]: event.endSec };
+      }
+    }
+  }
 
   attach(el: HTMLAudioElement) {
     if (this.audio === el) return;
@@ -341,9 +400,10 @@ class Player {
       this.afterPlaybackStarted(item, generation);
     } catch (e) {
       if (!this.transitions.isCurrent(generation)) return;
-      this.playing = false;
-      // A pause or skip interrupting play() is the user's doing, not a failure.
+      // A pause or skip interrupting play() is the user's doing, not a failure. The
+      // media events have already said what the state is now.
       if (isAbortError(e)) return;
+      this.playing = false;
       // The replacement source failing is already reported by the error listener, which by
       // then has spent this episode's retry. Anything else is ours to surface.
       if (!reloaded || !el.error) this.error = friendlyError(e, PLAY_FAILED);
@@ -357,21 +417,23 @@ class Player {
   private afterPlaybackStarted(item: QueueItem, generation: number) {
     this.startSession(item.episode);
     // Playlist loads lazily after playback starts (may hit network).
-    api
-      .getPlaylist(item.episode.id)
+    loadPlaylist(item.episode.id)
       .then((playlist) => {
         if (
           this.transitions.isCurrent(generation) &&
           this.current?.episode.id === item.episode.id
         ) {
           this.tracks = playlist.tracks;
+          this.playlistState = "ready";
           this.broadcastDuration = playlist.broadcast_duration_sec;
           item.episode.broadcast_duration_sec = playlist.broadcast_duration_sec;
           this.updateEndFade();
           this.finishAtScheduledEndIfNeeded();
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (this.transitions.isCurrent(generation)) this.playlistState = "failed";
+      });
   }
 
   private accumulateListen() {
@@ -410,6 +472,7 @@ class Player {
     if (this.sessionId) return;
     this.sessionId = crypto.randomUUID();
     this.sessionEpisode = episode;
+    this.sessionOfSongs = this.songMode;
     this.sessionSeconds = 0;
     this.tickAccum = 0;
     this.lastTickTime = this.playing ? performance.now() : 0;
@@ -421,17 +484,28 @@ class Player {
     const isLive = this.live !== null;
     const position = isLive ? 0 : Math.round(this.currentTime);
     const duration = isLive ? 0 : Math.round(this.duration);
+    // One favourite song is not progress through its broadcast. Without this, the last song
+    // of a show would mark the show as completed, and any other would move its resume point.
+    const tracksProgress = !isLive && !this.sessionOfSongs;
     // Treat "almost at the end" as completed even if the audio element never fires "ended".
-    const done = !isLive && (completed || (duration > 0 && position / duration >= 0.97));
+    const done =
+      tracksProgress && (completed || (duration > 0 && position / duration >= 0.97));
     // Keep the in-memory episode in sync so the row's progress bar / completed badge
     // update immediately without a reload.
-    if (!isLive) {
+    if (tracksProgress) {
       ep.resume_sec = position;
       if (duration > 0) ep.duration_sec = duration;
       if (done) ep.completed = true;
     }
     api
-      .recordListen(this.sessionId, ep.id, Math.round(this.sessionSeconds), done, position, duration)
+      .recordListen(
+        this.sessionId,
+        ep.id,
+        Math.round(this.sessionSeconds),
+        done,
+        this.sessionOfSongs ? null : position,
+        duration,
+      )
       .catch(() => {});
   }
 
@@ -518,6 +592,7 @@ class Player {
     this.audio.pause();
     this.playing = false;
     this.tracks = [];
+    this.playlistState = "loading";
     this.currentTime = 0;
     this.mediaDuration = 0;
     this.broadcastDuration = item.episode.broadcast_duration_sec;
@@ -564,9 +639,10 @@ class Player {
       // re-resolving a stale URL right now. Don't clobber its message or its retry with the
       // play() rejection. Failures before that (a dead resolve) are still ours to report.
       if (installed && this.audio?.error) return;
-      this.playing = false;
-      // A pause or skip interrupting play() is the user's doing, not a failure.
+      // A pause or skip interrupting play() is the user's doing, not a failure. The
+      // media events have already said what the state is now.
       if (isAbortError(e)) return;
+      this.playing = false;
       this.error = friendlyError(e, PLAY_FAILED);
     } finally {
       if (this.transitions.isCurrent(generation)) {
@@ -623,11 +699,11 @@ class Player {
       if (!this.transitions.isCurrent(generation)) return;
     } catch (e) {
       if (!this.transitions.isCurrent(generation)) return;
-      this.playing = false;
-      this.resetFade();
       // A pause interrupting play() is the user's doing, not a failure. The status poll
       // keeps the playlist panel, so only a real failure clears its spinner.
       if (isAbortError(e)) return;
+      this.playing = false;
+      this.resetFade();
       this.error = friendlyError(e, PLAY_FAILED);
       this.livePlaylistLoading = false;
     } finally {
@@ -725,7 +801,7 @@ class Player {
     if (!request) {
       // get_live_status only requests this load for a missing or stale hosted
       // playlist, so bypass the archive cache and fetch the latest appended rows.
-      request = api.getPlaylist(episodeId, true);
+      request = loadPlaylist(episodeId, true);
       this.livePlaylistLoads.set(episodeId, request);
     }
     try {
@@ -777,10 +853,11 @@ class Player {
       this.prepareFadeIn();
     }
     void this.audio.play().catch((error) => {
+      // A pause interrupting play() is the user's doing, not a failure.
+      // A dead source is being replaced right now; that path reports for itself.
+      if (isAbortError(error) || this.staleRetryActive) return;
       this.playing = false;
       if (this.live) this.resetFade();
-      // A pause interrupting play() is the user's doing, not a failure.
-      if (isAbortError(error)) return;
       this.error = friendlyError(error, PLAY_FAILED);
     });
   }
@@ -788,6 +865,12 @@ class Player {
   seek(sec: number) {
     if (!this.audio) return;
     const at = Math.max(0, Math.min(sec, this.duration || sec));
+    // Moving back from the end is a choice of where to go on, so play resumes there and
+    // not at the start of what finished.
+    if (this.completionHandled && !this.live && this.current && at < this.fadeEnd) {
+      this.completionHandled = false;
+      this.startSession(this.current.episode);
+    }
     this.audio.currentTime = at;
     // Paint the new position at once. `timeupdate` only fires a few times a second, so
     // waiting for the element would stutter the scrubber under the pointer and snap it
@@ -968,9 +1051,14 @@ class Player {
     void this.advanceOne();
   }
 
+  /** Jump to a song of the episode that plays, at the listener's own start if it has one. */
   seekToTrack(track: Track) {
-    if (track.start_sec === null) return;
-    this.seek(track.start_sec + this.offset);
+    const start = effectiveStart(track.start_sec, track.manual_start_sec);
+    if (start.known) this.seekToShowTime(start.sec);
+  }
+
+  private seekToShowTime(sec: number) {
+    this.seek(sec + this.offset);
     if (this.audio?.paused) this.resumeAudio();
   }
 
@@ -980,8 +1068,7 @@ class Player {
     this.seek(this.currentTime + delta);
   }
 
-  // Skip to the start of the next timestamped track in the current episode.
-  // Track timestamps are show-relative, so add the archive offset when seeking.
+  // Skip to the next mark in the current episode: a timecoded song or a saved moment.
   nextTrack() {
     // In a song queue the next song is the next queue entry, not the next timecode in
     // this episode: the queue is the list the listener chose.
@@ -989,19 +1076,12 @@ class Player {
       void this.advanceOne("stay");
       return;
     }
-    if (!this.tracks.length) return;
-    for (let i = this.currentTrackIndex + 1; i < this.tracks.length; i++) {
-      const s = this.tracks[i].start_sec;
-      if (s !== null) {
-        this.seek(s + this.offset);
-        if (this.audio?.paused) this.resumeAudio();
-        return;
-      }
-    }
+    const next = this.live ? null : nextMarkSec(this.tracks, this.showTime);
+    if (next !== null) this.seekToShowTime(next);
   }
 
-  // Song queue: step back one entry. Episode: skip to the previous track start, or if
-  // we're already a few seconds into the current track, restart it instead.
+  // Song queue: step back one entry. Episode: skip to the previous mark, or if we're
+  // already a few seconds past the current one, go back to that instead.
   prevTrack() {
     if (this.songMode) {
       const item = this.current;
@@ -1015,23 +1095,8 @@ class Player {
       else this.seek(this.entryStart(item));
       return;
     }
-    if (!this.tracks.length) return;
-    const idx = this.currentTrackIndex;
-    const curStart = idx >= 0 ? this.tracks[idx].start_sec : null;
-    const showTime = this.currentTime - this.offset;
-    if (curStart !== null && showTime - curStart > 3) {
-      this.seek(curStart + this.offset);
-      return;
-    }
-    for (let i = idx - 1; i >= 0; i--) {
-      const s = this.tracks[i].start_sec;
-      if (s !== null) {
-        this.seek(s + this.offset);
-        if (this.audio?.paused) this.resumeAudio();
-        return;
-      }
-    }
-    this.seek((curStart ?? 0) + this.offset);
+    if (!this.canPrevTrack) return;
+    this.seekToShowTime(prevMarkSec(this.tracks, this.showTime));
   }
 
   setVolume(v: number) {
@@ -1056,18 +1121,26 @@ class Player {
     this.applyAudioVolume();
   }
 
-  setEpisodeFavourite(fav: boolean) {
+  /**
+   * Star or unstar a song, from any page. A song with no playlist time, starred while its
+   * episode plays, starts where the listener heard it.
+   */
+  async toggleSongFavourite(track: Track): Promise<boolean> {
+    const favourite = await toggleFavourite("track", String(track.id));
+    const at = favourite ? this.starStartFor(track) : null;
+    if (at !== null) await this.setSongStart(track.id, at);
+    return favourite;
+  }
+
+  /** Save the playhead as a favourite of its own. Returns it, or null when it cannot be. */
+  async saveMoment(): Promise<Track | null> {
     const item = this.current;
-    if (item) item.episode.favourite = fav;
-  }
-
-  setLiveEpisodeFavourite(fav: boolean) {
-    if (this.liveEpisode) this.liveEpisode.episode.favourite = fav;
-  }
-
-  setTrackFavourite(trackId: number, fav: boolean) {
-    const t = this.tracks.find((x) => x.id === trackId);
-    if (t) t.favourite = fav;
+    if (!this.canSaveMoment || !item) return null;
+    const at = Math.max(0, Math.round(this.showTime));
+    return change(
+      () => api.saveMoment(item.episode.id, at),
+      (track) => ({ type: "moment", track }),
+    );
   }
 
   /**
@@ -1126,31 +1199,15 @@ class Player {
   }
 
   /**
-   * Save `endSec` (show-relative, or null to clear) as a song's end. Applies at once to the
-   * song if it is playing. Returns the mark it replaced, for undo.
-   */
-  async setSongEnd(trackId: number, endSec: number | null): Promise<number | null> {
-    const row = this.tracks.find((t) => t.id === trackId);
-    const queued = this.queue.find((q) => q.song?.id === trackId)?.song;
-    const previous =
-      trackId in this.manualEnds
-        ? this.manualEnds[trackId]
-        : (row?.manual_end_sec ?? queued?.manualEndSec ?? null);
-    await api.setTrackEnd(trackId, endSec);
-    this.manualEnds = { ...this.manualEnds, [trackId]: endSec };
-    return previous;
-  }
-
-  /**
    * Show-relative position to save as the start of `track` when it is starred now, or
-   * null. Only for a song with no playlist timecode, and only while its own episode
-   * plays: then the playhead is the best clue the listener gives about where it is.
+   * null. Only for a song with no start yet, and only while its own episode plays: then
+   * the playhead is the best clue the listener gives about where it is.
    */
-  starStartFor(track: { id: number; episode_id: number; start_sec: number | null }): number | null {
+  private starStartFor(track: Track): number | null {
     const item = this.current;
     if (this.live || !item || item.episode.id !== track.episode_id) return null;
-    if (track.start_sec !== null || !this.duration) return null;
-    return Math.max(0, Math.round(this.currentTime - this.offset));
+    if (!this.duration || effectiveStart(track.start_sec, track.manual_start_sec).known) return null;
+    return Math.max(0, Math.round(this.showTime));
   }
 
   /**
@@ -1159,20 +1216,25 @@ class Player {
    */
   private applySongStart(trackId: number, startSec: number | null) {
     if (!this.queue.some((q) => q.song?.id === trackId)) return;
-    this.queue = this.queue.map((q) => {
+    const moved = (q: QueueItem): QueueItem => {
       if (q.song?.id !== trackId) return q;
       const start = effectiveStart(q.song.playlistStartSec ?? null, startSec);
       return {
         ...q,
         song: { ...q.song, startSec: start.sec, startKnown: start.known, manualStartSec: startSec },
       };
-    });
+    };
+    this.queue = this.queue.map(moved);
+    // Turning shuffle off goes back to this list, which has to know the new start too.
+    this.queueSource = this.queueSource.map(moved);
   }
 
   /** Save `startSec` (show-relative, or null to clear) as a song's start. */
-  async setSongStart(trackId: number, startSec: number | null): Promise<void> {
-    await api.setTrackStart(trackId, startSec);
-    this.applySongStart(trackId, startSec);
+  private async setSongStart(trackId: number, startSec: number | null): Promise<void> {
+    await change(
+      () => api.setTrackStart(trackId, startSec),
+      () => ({ type: "marks", trackId, startSec }),
+    );
   }
 
   /**
@@ -1181,9 +1243,10 @@ class Player {
    * the entry starts.
    */
   async setSongRange(trackId: number, startSec: number | null, endSec: number | null) {
-    await api.setTrackRange(trackId, startSec, endSec);
-    this.applySongStart(trackId, startSec);
-    this.manualEnds = { ...this.manualEnds, [trackId]: endSec };
+    await change(
+      () => api.setTrackRange(trackId, startSec, endSec),
+      () => ({ type: "marks", trackId, startSec, endSec }),
+    );
   }
 
   /** The listener's current start and end marks for a song (show-relative), for editors. */
@@ -1200,17 +1263,19 @@ class Player {
 
   /**
    * Mark the playhead as the end of the song entry that is playing. The song then stops
-   * here, which is the point: the listener heard where it ends. Returns the replaced mark
-   * for undo, or undefined when there is nothing to mark (not a song, or too close to its
-   * start).
+   * here, which is the point: the listener heard where it ends. Returns false when there
+   * is nothing to mark (not a song, or too close to its start).
    */
-  async markSongEnd(): Promise<{ trackId: number; previous: number | null } | undefined> {
+  async markSongEnd(): Promise<boolean> {
     const song = this.current?.song;
-    if (this.live || !song) return undefined;
-    const endSec = Math.round(this.currentTime - this.offset);
-    if (endSec < song.startSec + MIN_SONG_SEC) return undefined;
-    const previous = await this.setSongEnd(song.id, endSec);
-    return { trackId: song.id, previous };
+    if (this.live || !song) return false;
+    const endSec = Math.round(this.showTime);
+    if (endSec < song.startSec + MIN_SONG_SEC) return false;
+    await change(
+      () => api.setTrackEnd(song.id, endSec),
+      () => ({ type: "marks", trackId: song.id, endSec }),
+    );
+    return true;
   }
 
   private haltAtQueueEnd() {
@@ -1307,6 +1372,9 @@ class Player {
     this.liveTrackIndex = -1;
     this.tracks = [];
     this.playing = false;
+    // The load this cut short no longer counts as current, so it will not say it is done.
+    this.loading = false;
+    this.error = null;
     this.currentTime = 0;
     this.mediaDuration = 0;
     this.broadcastDuration = null;

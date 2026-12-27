@@ -1,9 +1,14 @@
 <script lang="ts">
   import { restingAnchor, type Point } from "$lib/back-anchor";
+  import { backLink } from "$lib/show-link";
+  import { page } from "$app/stores";
   import { onMount } from "svelte";
 
-  // "← All shows" for the show and live views. Playlists run long, so once the
-  // inline link scrolls out of <main> a fixed copy takes over at the exact spot
+  const back = $derived(backLink($page.state.from));
+
+  // For the live view, which has no sticky bar to hold the link the way the show view
+  // does (see CatalogNav). Once the inline link scrolls out of <main> a fixed copy takes
+  // over at the exact spot
   // the inline one occupied at rest — the two states read as one element that
   // stopped moving rather than a control that jumped to a corner.
   let backEl: HTMLElement;
@@ -54,17 +59,17 @@
   });
 </script>
 
-<a bind:this={backEl} href="/" class="back">← All shows</a>
+<a bind:this={backEl} href={back.href} class="back">{back.label}</a>
 
 {#if floating}
   <!-- Decorative duplicate: the inline link above is the one keyboard and
        screen-reader users get, and focusing it scrolls it back into view. -->
   <a
-    href="/"
+    href={back.href}
     class="back-pill"
     style="left: {anchor.left}px; top: {anchor.top}px;"
     aria-hidden="true"
-    tabindex="-1">← All shows</a
+    tabindex="-1">{back.label}</a
   >
 {/if}
 
@@ -74,7 +79,6 @@
     margin-bottom: 12px;
     color: var(--c-dim);
   }
-  /* Sits above CatalogNav (z 5) so a pinned search bar can't cover it. */
   .back-pill {
     position: fixed;
     z-index: 6;

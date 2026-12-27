@@ -23,13 +23,17 @@
   import ListToolbar from "$lib/ListToolbar.svelte";
   import { LatestRequest } from "$lib/request-gate";
   import { reportError } from "$lib/toaster.svelte";
-  import { shareShowRef, shareEpisodeRef, shareTrackRef, wfmuShowUrl } from "$lib/share";
+  import { shareShowRef, shareEpisodeRef, shareTrackRef, wfmuEpisodeUrl } from "$lib/share";
+  import { change, onLibraryChange, toggleFavourite, type FavouriteKind } from "$lib/library-events";
+  import { liveStationId, openShow, showHref } from "$lib/show-link";
   import {
     MIN_SONG_SEC,
     SONG_LENGTH_GRACE_SEC,
     canPlayFavouriteSong,
     effectiveStart,
     parseClock,
+    resumePosition,
+    songLabel,
   } from "$lib/track-playback";
   import { playGlyph } from "$lib/play-icon";
   import { episodeQueueFrom, songQueueFrom } from "$lib/queue-build";
@@ -203,19 +207,14 @@
   // pressed play near the bottom of the page.
   const orderedTracks = $derived(songBlocks.flatMap((g) => g.items));
 
-  // Which row is sounding. The queue entry is authoritative and is known before the lazily
-  // fetched playlist lands; without one, the playhead's position inside the episode
-  // decides. Live counts too: its tracks are real playlist rows and can be favourites.
+  // Which row is sounding. Live counts too: its tracks are real playlist rows and can be
+  // favourites.
   const playingEpisodeId = $derived(
     player.current?.episode.id ?? player.liveEpisode?.episode.id ?? null,
   );
-  const playingTrackId = $derived(
-    player.current?.song?.id ??
-      (player.currentTrackIndex >= 0 ? player.tracks[player.currentTrackIndex].id : null),
-  );
 
   const isPlayingTrack = (row: TrackRowData) =>
-    row.episodeId === playingEpisodeId && row.id === playingTrackId;
+    row.episodeId === playingEpisodeId && row.id === player.playingTrackId;
   const isPlayingEpisode = (row: EpisodeRow) => row.id === playingEpisodeId;
 
   let episodeListEl = $state<HTMLElement | null>(null);
@@ -228,7 +227,7 @@
   // where it is, so this only ever acts when the queue has advanced out of view.
   $effect(() => {
     const songs = tab === "songs";
-    const id = songs ? playingTrackId : tab === "episodes" ? playingEpisodeId : null;
+    const id = songs ? player.playingTrackId : tab === "episodes" ? playingEpisodeId : null;
     if (id === null || id === followedRowId) return;
     const rows: { id: number }[] = songs ? orderedTracks : shownEpisodes;
     const at = rows.findIndex((r) => r.id === id);
@@ -348,6 +347,9 @@
     if (mounted) untrack(() => void load());
   });
 
+  // A star, a mark or a moment set anywhere, the player bar included, shows here at once.
+  onMount(() => onLibraryChange(() => void load()));
+
   onMount(() => {
     mounted = true;
     loadPrefs();
@@ -386,12 +388,14 @@
     };
   });
 
+  // Pressing play in any of these lists also opens the show page on what plays, with a
+  // link back here. The page and the audio load apart, so neither waits for the other.
   async function playDownload(row: DownloadRow) {
     if (!row.show_id) return;
     try {
-      const detail = await api.getShow(row.show_id);
-      const ep = detail.episodes.find((e) => e.id === row.download.episode_id);
-      if (ep) await player.playEpisode(ep, row.show_name ?? row.show_id);
+      const { episode, show_name } = await api.getEpisode(row.download.episode_id);
+      await openShow(episode.show_id, { episodeId: episode.id, from: "profile" });
+      await player.playEpisode(episode, show_name, resumePosition(episode));
     } catch (e) {
       reportError(e, (m) => (error = m));
     }
@@ -420,14 +424,17 @@
     return `${Math.round(n / 1e3)} KB`;
   }
 
-  async function toggleFav(kind: "show" | "episode" | "track", refId: string) {
+  async function toggleFav(kind: FavouriteKind, refId: string) {
     try {
-      await api.toggleFavourite(kind, refId);
-      await load();
+      await toggleFavourite(kind, refId);
     } catch (e) {
       reportError(e, (m) => (error = m));
     }
   }
+
+  // A live stream's own episodes (negative ids) are never archived under that id.
+  const canPlayEpisode = (row: EpisodeRow) =>
+    row.episode ? row.episode.has_audio : row.id > 0;
 
   // Playing a row queues that row and everything below it, so a list of favourites plays
   // through like a record rather than stopping after one item.
@@ -438,15 +445,18 @@
     }
     try {
       const items = episodeQueueFrom(shownEpisodes, row.id);
-      if (items[0]?.episode.id === row.id) {
-        await player.playQueue(items);
-        return;
+      if (items[0]?.episode.id !== row.id) {
+        // A row from the listening stats has no stored `Episode`, so it is looked up,
+        // then leads the rest of the list.
+        const { episode } = await api.getEpisode(row.id);
+        if (!episode.has_audio) {
+          error = "This episode has no archived audio.";
+          return;
+        }
+        items.unshift({ episode, showName: row.showName });
       }
-      // A row from the listening stats has no stored `Episode`, so it is resolved through
-      // its show the same way an offline copy is, then leads the rest of the list.
-      const detail = await api.getShow(row.showId);
-      const ep = detail.episodes.find((e) => e.id === row.id);
-      if (ep) await player.playQueue([{ episode: ep, showName: row.showName }, ...items]);
+      await openShow(row.showId, { episodeId: row.id, from: "profile" });
+      await player.playQueue(items, 0, resumePosition(items[0].episode));
     } catch (e) {
       reportError(e, (m) => (error = m));
     }
@@ -460,10 +470,20 @@
     }
     try {
       const items = songQueueFrom(orderedTracks, row.id);
-      if (items.length) await player.playQueue(items);
+      if (!items.length) return;
+      await openSong(row);
+      await player.playQueue(items);
     } catch (e) {
       reportError(e, (m) => (error = m));
     }
+  }
+
+  const openSong = (row: TrackRowData) =>
+    openShow(row.showId, { episodeId: row.episodeId, trackId: row.id, from: "profile" });
+
+  function onRowLink(event: MouseEvent, open: () => Promise<void>) {
+    event.preventDefault();
+    void open();
   }
 
   // -- Song range editor -----------------------------------------------------
@@ -475,6 +495,9 @@
   let rangeEditId = $state<number | null>(null);
   let startDraft = $state("");
   let endDraft = $state("");
+  // Only a saved moment can be named; a playlist song has WFMU's names.
+  let artistDraft = $state("");
+  let titleDraft = $state("");
   let rangeError = $state<string | null>(null);
   // What the fields held when the editor opened. A field left as it was keeps an
   // automatic value automatic instead of freezing it into a mark.
@@ -494,6 +517,28 @@
     return null;
   }
 
+  const isMarked = (row: TrackRowData) =>
+    row.manualStartSec !== null || row.manualEndSec !== null;
+
+  /** The line under a song: where it is from, and which part of the show it plays. */
+  function songDetail(row: TrackRowData): string {
+    const start = rowStart(row);
+    const end = knownEnd(row);
+    const parts = [row.showName, row.airDate];
+    if (!row.episode.has_audio) {
+      if (row.episodeId < 0 || liveStationId(row.showId) !== null) {
+        parts.push("from a live stream");
+        parts.push(liveRelink.running ? "checking the archive..." : "waiting for the archive");
+      } else parts.push("no archived audio");
+    } else if (!start.known) {
+      parts.push("start not set", end && `ends ${fmtTime(end.sec)}`);
+    } else if (end || start.manual || row.own) {
+      const range = fmtTime(start.sec) + (end ? ` to ${fmtTime(end.sec)}` : "");
+      parts.push(isMarked(row) ? `${range} (your mark)` : range);
+    }
+    return parts.filter(Boolean).join(", ");
+  }
+
   function openRangeEditor(row: TrackRowData) {
     const start = rowStart(row);
     rangeEditId = row.id;
@@ -503,6 +548,8 @@
     endDraft = end ? fmtTime(end.sec) : "";
     startInitial = startDraft;
     endInitial = endDraft;
+    artistDraft = row.artist ?? "";
+    titleDraft = row.title ?? "";
   }
 
   function closeRangeEditor() {
@@ -533,13 +580,24 @@
       rangeError = "End must be after the start.";
       return;
     }
+    const renamed = artistDraft !== (row.artist ?? "") || titleDraft !== (row.title ?? "");
     try {
+      if (row.own && renamed) {
+        await change(
+          () => api.nameMoment(row.id, artistDraft, titleDraft),
+          (track) => ({ type: "moment", track }),
+        );
+      }
       await player.setSongRange(row.id, startSec, endSec);
       closeRangeEditor();
-      await load();
     } catch (e) {
       reportError(e, (m) => (rangeError = m));
     }
+  }
+
+  function onRangeKey(event: KeyboardEvent, row: TrackRowData) {
+    if (event.key === "Enter") void saveRange(row);
+    else if (event.key === "Escape") closeRangeEditor();
   }
 
   async function exportCsv(kind: "favourites" | "listens" | "stats") {
@@ -627,7 +685,7 @@
             {#each shownShows.slice(0, visible) as row, i (row.id)}
               <div class="row">
                 <span class="rank">{i + 1}</span>
-                <a class="row-main" href={"/show/" + row.id}>
+                <a class="row-main" href={showHref(row.id)}>
                   <span class="row-text">
                     <span class="row-name">{row.name}</span>
                     {#if row.dj}<span class="row-sub">with {row.dj}</span>{/if}
@@ -640,13 +698,16 @@
                 <span class="num narrow">{row.plays ? `${row.plays}x` : "-"}</span>
                 <div class="row-actions">
                   <button class="mini" onclick={() => shareShowRef(row.id, row.name, row.dj)} aria-label={`Share ${row.name}`} title="Share"><Icon name="share" /></button>
-                  <button
-                    class="mini"
-                    class:starred={row.favourite}
-                    onclick={() => toggleFav("show", row.id)}
-                    aria-label={row.favourite ? `Remove ${row.name} from favourites` : `Add ${row.name} to favourites`}
-                    title={row.favourite ? "Remove from favourites" : "Add to favourites"}
-                  ><Icon name="star" filled={row.favourite} /></button>
+                  <!-- A live station is not a show of the catalog, so it cannot be a favourite. -->
+                  {#if liveStationId(row.id) === null}
+                    <button
+                      class="mini"
+                      class:starred={row.favourite}
+                      onclick={() => toggleFav("show", row.id)}
+                      aria-label={row.favourite ? `Remove ${row.name} from favourites` : `Add ${row.name} to favourites`}
+                      title={row.favourite ? "Remove from favourites" : "Add to favourites"}
+                    ><Icon name="star" filled={row.favourite} /></button>
+                  {/if}
                 </div>
               </div>
             {/each}
@@ -689,15 +750,20 @@
                 <button
                   class="play"
                   onclick={() => playEpisodeRow(row)}
-                  disabled={row.episode !== null && !row.episode.has_audio}
+                  disabled={!canPlayEpisode(row)}
                   aria-label={now
                     ? player.playing ? "Pause episode" : "Resume episode"
                     : `Play ${row.showName} episode`}
                   title={now
                     ? player.playing ? "Pause episode" : "Resume episode"
-                    : "Play"}
+                    : canPlayEpisode(row) ? "Play and open the show page" : "No archived audio"}
                 ><Icon name={playGlyph(now, player.playing)} /></button>
-                <a class="row-main" href={"/show/" + row.showId}>
+                <a
+                  class="row-main"
+                  href={showHref(row.showId)}
+                  onclick={(e) =>
+                    onRowLink(e, () => openShow(row.showId, { episodeId: row.id, from: "profile" }))}
+                >
                   <span class="row-text">
                     <span class="row-name">{row.showName}</span>
                     <span class="row-sub">
@@ -711,7 +777,7 @@
                 <span class="num">{row.seconds ? fmtHours(row.seconds) : "-"}</span>
                 <span class="num narrow">{row.plays ? `${row.plays}x` : "-"}</span>
                 <div class="row-actions">
-                  <button class="mini" onclick={() => shareEpisodeRef(row.showName, row.id, row.airDate, row.title)} aria-label={`Share ${row.showName} episode`} title="Share"><Icon name="share" /></button>
+                  <button class="mini" onclick={() => shareEpisodeRef(row.showId, row.showName, row.id, row.airDate, row.title)} aria-label={`Share ${row.showName} episode`} title="Share"><Icon name="share" /></button>
                   <button
                     class="mini"
                     class:starred={row.favourite}
@@ -744,7 +810,7 @@
         {#if shownTracks.length === 0}
           <p class="muted">
             {trackRows.length === 0
-              ? "None yet. Favourite songs from a playlist."
+              ? "None yet. Star a song in a playlist, or save a moment of a show without one."
               : "No song matches that filter."}
           </p>
         {:else}
@@ -759,7 +825,7 @@
               {#each group.items as row (row.id)}
                 {@const now = isPlayingTrack(row)}
                 {@const start = rowStart(row)}
-                {@const marked = row.manualStartSec !== null || row.manualEndSec !== null}
+                {@const marked = isMarked(row)}
                 <div
                   class="row"
                   class:now
@@ -773,8 +839,8 @@
                     aria-label={now
                       ? player.playing ? "Pause song" : "Resume song"
                       : canPlayFavouriteSong(row.episode.has_audio)
-                        ? `Play ${row.artist ?? "unknown artist"}, ${row.title ?? "unknown song"}`
-                        : `Playback unavailable for ${row.artist ?? "unknown artist"}, ${row.title ?? "unknown song"}: no archived audio`}
+                        ? `Play ${songLabel(row, ", ")}`
+                        : `Playback unavailable for ${songLabel(row, ", ")}: no archived audio`}
                     title={now
                       ? player.playing ? "Pause song" : "Resume song"
                       : !row.episode.has_audio
@@ -785,19 +851,37 @@
                   ><Icon name={playGlyph(now, player.playing)} /></button>
                   <div class="row-main">
                     <span class="row-text">
-                      <span class="row-name"><b>{row.artist ?? "?"}</b> / {row.title ?? "?"}</span>
+                      <a
+                        class="row-name"
+                        href={showHref(row.showId)}
+                        onclick={(e) => onRowLink(e, () => openSong(row))}
+                        title="Open the show page at this song"
+                      >{#if row.artist === null && row.title === null}<b>{songLabel(row, "")}</b>{:else}<b>{row.artist ?? "?"}</b> / {row.title ?? "?"}{/if}</a>
                       {#if rangeEditId === row.id}
                         <span class="end-edit">
+                          {#if row.own}
+                            <input
+                              class="end-input name-input"
+                              bind:value={artistDraft}
+                              placeholder="Artist or guest"
+                              aria-label="Artist or guest"
+                              onkeydown={(e) => onRangeKey(e, row)}
+                            />
+                            <input
+                              class="end-input name-input"
+                              bind:value={titleDraft}
+                              placeholder="Title"
+                              aria-label="Title"
+                              onkeydown={(e) => onRangeKey(e, row)}
+                            />
+                          {/if}
                           <span class="row-sub">Starts</span>
                           <input
                             class="end-input"
                             bind:value={startDraft}
                             placeholder={row.startSec !== null ? fmtTime(row.startSec) : "0:00"}
                             aria-label="Song start time"
-                            onkeydown={(e) => {
-                              if (e.key === "Enter") void saveRange(row);
-                              else if (e.key === "Escape") closeRangeEditor();
-                            }}
+                            onkeydown={(e) => onRangeKey(e, row)}
                           />
                           <span class="row-sub">ends</span>
                           <input
@@ -805,10 +889,7 @@
                             bind:value={endDraft}
                             placeholder="auto"
                             aria-label="Song end time"
-                            onkeydown={(e) => {
-                              if (e.key === "Enter") void saveRange(row);
-                              else if (e.key === "Escape") closeRangeEditor();
-                            }}
+                            onkeydown={(e) => onRangeKey(e, row)}
                           />
                           <button class="end-btn" type="button" onclick={() => saveRange(row)}>Save</button>
                           <button class="end-btn" type="button" onclick={closeRangeEditor}>Cancel</button>
@@ -816,14 +897,7 @@
                           {#if rangeError}<span class="end-error" role="alert">{rangeError}</span>{/if}
                         </span>
                       {:else}
-                        {@const end = knownEnd(row)}
-                        <span class="row-sub">
-                          {row.showName}, {row.airDate ?? ""}
-                          {#if !row.episode.has_audio && (row.episode.id < 0 || row.episode.show_id.startsWith("live-"))}, from a live stream, {liveRelink.running ? "checking the archive..." : "waiting for the archive"}
-                          {:else if !row.episode.has_audio}, no archived audio
-                          {:else if !start.known}, start not set{end ? `, ends ${fmtTime(end.sec)}` : ""}
-                          {:else if end || start.manual}, {fmtTime(start.sec)}{end ? ` to ${fmtTime(end.sec)}` : ""}{marked ? " (your mark)" : ""}{/if}
-                        </span>
+                        <span class="row-sub">{songDetail(row)}</span>
                       {/if}
                     </span>
                   </div>
@@ -832,11 +906,13 @@
                       class="mini"
                       class:on={marked}
                       onclick={() => (rangeEditId === row.id ? closeRangeEditor() : openRangeEditor(row))}
-                      aria-label="Set song start and end"
+                      aria-label={row.own ? "Name this moment and set its start and end" : "Set song start and end"}
                       aria-expanded={rangeEditId === row.id}
-                      title={marked ? "Song start and end: your mark" : "Set song start and end"}
+                      title={row.own
+                        ? "Name this moment, set its start and end"
+                        : marked ? "Song start and end: your mark" : "Set song start and end"}
                     ><Icon name="range" filled={marked} /></button>
-                    <button class="mini" onclick={() => shareTrackRef(row.artist, row.title, row.showName, row.airDate, wfmuShowUrl(row.showId))} aria-label="Share song" title="Share"><Icon name="share" /></button>
+                    <button class="mini" onclick={() => shareTrackRef(row.artist, row.title, row.showName, row.airDate, wfmuEpisodeUrl(row.episodeId, row.showId))} aria-label="Share song" title="Share"><Icon name="share" /></button>
                     <button class="mini starred" onclick={() => toggleFav("track", String(row.id))} aria-label="Remove song from favourites" title="Remove from favourites"><Icon name="star" filled /></button>
                   </div>
                 </div>
@@ -1094,6 +1170,9 @@
   .row-main:hover {
     text-decoration: none;
   }
+  a.row-name {
+    color: inherit;
+  }
   .row-text {
     min-width: 0;
     display: flex;
@@ -1211,6 +1290,9 @@
     background: var(--c-surface2);
     border: 1px solid var(--c-dim);
     border-radius: 4px;
+  }
+  .name-input {
+    width: 20ch;
   }
   .end-btn {
     font: inherit;

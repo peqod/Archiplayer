@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
 import {
-  canPlayExactTrack,
   canPlayFavouriteSong,
   effectiveStart,
-  hasExactTrackTimestamp,
   parseClock,
   segmentEndSec,
   songEnd,
@@ -14,21 +12,6 @@ function test(name, body) {
   body();
   process.stdout.write(`ok - ${name}\n`);
 }
-
-test("timestamped tracks expose exact-song playback when episode audio exists", () => {
-  assert.equal(hasExactTrackTimestamp(0), true);
-  assert.equal(hasExactTrackTimestamp(125), true);
-  assert.equal(canPlayExactTrack(true, 125), true);
-});
-
-test("untimestamped tracks never expose exact-song playback", () => {
-  assert.equal(hasExactTrackTimestamp(null), false);
-  assert.equal(canPlayExactTrack(true, null), false);
-});
-
-test("timestamped tracks remain unavailable when the episode has no audio", () => {
-  assert.equal(canPlayExactTrack(false, 125), false);
-});
 
 test("a song ends where the next timecoded track starts", () => {
   const tracks = [{ start_sec: 0 }, { start_sec: 190 }, { start_sec: 400 }];

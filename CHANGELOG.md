@@ -7,6 +7,48 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Releases before 0.4.0 predate this
 file; their notes are on the [releases page](https://github.com/peqod/Archiplayer/releases).
 
+## [Unreleased]
+
+### Added
+
+- Saved moments, for shows without a playlist and for playlists without times. While such an
+  episode plays, the star in the player (or `F`) saves the current position. Moments are in
+  Profile > Songs: you can play them, name them and set their start and end. The scrubber
+  shows them, and the previous and next song buttons jump between them.
+- When you play a favourite song or an episode from your profile, its show page opens, with
+  the playlist open on the song. The link next to the search field goes back to your profile.
+- The name of a song in Profile > Songs opens its show page without playing it. A song found in
+  search that has no time opens its playlist, instead of a button that does nothing.
+- Episodes played from the profile continue where you stopped, the same as on the show page.
+- A song that you starred in a playlist without times now also plays from its saved start on
+  the show page.
+
+### Changed
+
+- On the show page, the back link is now in the search bar at the top, which always stays
+  visible. Before, a floating button covered the play button of the episode under it.
+
+### Fixed
+
+- A favourite stays on its song when WFMU edits the playlist. Before, a song added, moved or
+  removed above it gave the star, and your start and end marks, to a different song. If the
+  song leaves the playlist, your favourite stays.
+- A star set in one place shows everywhere at once. Before, the player and the show page could
+  disagree, and the next press then removed the favourite.
+- After an episode ends, choosing a song in its playlist plays that song and not the episode
+  from the start.
+- During a list of favourite songs, choosing another song of the same episode on the show page
+  plays that song. Before, it skipped to the next favourite.
+- Listening to one favourite song no longer moves the resume position of its episode, or marks
+  the episode as completed.
+- Playlists with times out of order, or with two songs at one time, name the correct song, and
+  the previous button no longer sticks there.
+- Playing from the profile starts at once, also for a show that was not opened for a long time.
+- Live stations in the profile open their live page, show their name and share a working link.
+- The oldest Wake and Bake Podcast episodes play. WFMU keeps them on podcast.wfmu.org.
+- A download that was cut off by a crash can be started again.
+- Pages with accented characters in the wrong place no longer stop a show from loading.
+
 ## [0.6.1] - 2026-11-05
 
 ### Fixed

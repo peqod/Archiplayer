@@ -2,6 +2,7 @@
   import { page } from "$app/stores";
   import {
     api,
+    fmtTime,
     type Episode,
     type Show,
     type Track,
@@ -14,13 +15,18 @@
   import { shareShow, shareEpisode, shareTrack, wfmuEpisodeUrl } from "$lib/share";
   import TrackRow from "$lib/TrackRow.svelte";
   import CatalogNav from "$lib/CatalogNav.svelte";
-  import BackButton from "$lib/BackButton.svelte";
-  import { centerEpisodeRow } from "$lib/episode-scroll";
+  import { centerEpisodeRow, centerRow } from "$lib/episode-scroll";
+  import { loadPlaylist, onLibraryChange, toggleFavourite } from "$lib/library-events";
   import { LatestRequest } from "$lib/request-gate";
   import { isOfflineError } from "$lib/errors";
   import { reportError } from "$lib/toaster.svelte";
-  import { canPlayExactTrack } from "$lib/track-playback";
-  import { onMount, tick } from "svelte";
+  import {
+    applyToTracks,
+    effectiveStart,
+    isOwnRow,
+    resumePosition,
+  } from "$lib/track-playback";
+  import { onMount, tick, untrack } from "svelte";
 
   function openWfmu(e: MouseEvent) {
     e.preventDefault();
@@ -36,7 +42,9 @@
   let expanded = $state<Record<number, Track[] | "loading">>({});
   let downloading = $state<Record<number, { bytes: number; total: number }>>({});
   let episodeListEl = $state<HTMLElement | null>(null);
-  let centeredEpisodeId: number | null = null;
+  // The navigation whose target is already in view. Deliberately not $state: the effect
+  // that reads it also writes it.
+  let revealed: App.PageState | null = null;
   let reverse = $state(false);
   const detailRequests = new LatestRequest();
   const playlistRequests = new Map<number, LatestRequest>();
@@ -56,22 +64,36 @@
     return ep && ep.show_id === showId ? ep.id : null;
   }
 
-  async function centerRequestedEpisode() {
-    // Explicit request (random-show nav) wins; otherwise fall back to the playhead.
-    const episodeId = $page.state.centerEpisodeId ?? playheadEpisodeId();
-    if (!episodeId || centeredEpisodeId === episodeId) return;
-
-    await tick();
+  // Bring the episode a link asked for into view, and the song in its playlist when the
+  // link names one. A plain visit falls back to the episode that is playing.
+  async function reveal(target: App.PageState) {
+    const episodeId = target.centerEpisodeId ?? playheadEpisodeId();
+    if (!episodeId) return;
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (centerEpisodeRow(episodeListEl, episodeId, reducedMotion)) {
-      centeredEpisodeId = episodeId;
-    }
+    await tick();
+    centerEpisodeRow(episodeListEl, episodeId, reducedMotion);
+
+    const trackId = target.centerTrackId;
+    const ep = episodes.find((e) => e.id === episodeId);
+    if (!trackId || !ep) return;
+    if (!expanded[episodeId]) await togglePlaylist(ep);
+    await tick();
+    // The playlist can take a while to arrive; by then the listener may have moved on.
+    if (revealed !== target) return;
+    centerRow(episodeListEl, "data-track-id", trackId, reducedMotion);
   }
+
+  $effect(() => {
+    const target = $page.state;
+    if (loading || !show || target === revealed) return;
+    revealed = target;
+    untrack(() => void reveal(target));
+  });
 
   // Crossing 760px reflows the episode rows into their compact grid, changing every
   // row height. The scroll offset
   // that had the playhead centred now points elsewhere, so recompute it. Same
-  // episode, so this skips the centerRequestedEpisode guard on purpose.
+  // episode, so this does not wait for a new navigation the way `reveal` does.
   function recenterPlayhead() {
     const episodeId = playheadEpisodeId();
     if (!episodeId) return;
@@ -101,25 +123,28 @@
     } finally {
       if (detailRequests.isCurrent(generation)) loading = false;
     }
-    if (detailRequests.isCurrent(generation)) await centerRequestedEpisode();
   }
 
   $effect(() => {
     const requestedShowId = showId;
     const generation = detailRequests.begin();
-    for (const request of playlistRequests.values()) request.invalidate();
-    playlistRequests.clear();
     show = null;
     episodes = [];
     expanded = {};
-    centeredEpisodeId = null;
+    revealed = null;
     reverse = false; // each show opens newest-first
     loading = true;
     // The backend serves cached history while applying its freshness policy, avoiding
     // a second immediate show scrape and repeated archive-year walks.
     void load(requestedShowId, generation);
 
-    return () => detailRequests.invalidate(generation);
+    // Leaving, for another show or another page, makes everything under way stale.
+    return () => {
+      detailRequests.invalidate(generation);
+      for (const request of playlistRequests.values()) request.invalidate();
+      playlistRequests.clear();
+      revealed = null;
+    };
   });
 
   onMount(() => {
@@ -152,6 +177,24 @@
     };
   });
 
+  onMount(() =>
+    onLibraryChange((change) => {
+      if (change.type === "favourite" && change.kind === "show" && show?.id === change.refId) {
+        show = { ...show, favourite: change.favourite };
+      }
+      if (change.type === "favourite" && change.kind === "episode") {
+        episodes = episodes.map((e) =>
+          String(e.id) === change.refId ? { ...e, favourite: change.favourite } : e,
+        );
+      }
+      for (const [id, rows] of Object.entries(expanded)) {
+        if (!Array.isArray(rows)) continue;
+        const next = applyToTracks(rows, Number(id), change);
+        if (next !== rows) expanded = { ...expanded, [id]: next };
+      }
+    }),
+  );
+
   async function togglePlaylist(ep: Episode) {
     if (expanded[ep.id]) {
       playlistRequests.get(ep.id)?.invalidate();
@@ -160,18 +203,16 @@
       expanded = rest;
       return;
     }
-    const requestedShowId = showId;
     const request = new LatestRequest();
     const generation = request.begin();
     playlistRequests.set(ep.id, request);
     expanded = { ...expanded, [ep.id]: "loading" };
     try {
-      const playlist = await api.getPlaylist(ep.id);
+      const playlist = await loadPlaylist(ep.id);
       const tracks = playlist.tracks;
       if (
         playlistRequests.get(ep.id) !== request ||
-        !request.isCurrent(generation) ||
-        showId !== requestedShowId
+        !request.isCurrent(generation)
       )
         return;
       expanded = { ...expanded, [ep.id]: tracks };
@@ -179,7 +220,7 @@
         e.id === ep.id
           ? {
               ...e,
-              track_count: tracks.length,
+              track_count: tracks.filter((t) => !isOwnRow(t)).length,
               broadcast_duration_sec: playlist.broadcast_duration_sec,
             }
           : e,
@@ -187,8 +228,7 @@
     } catch (e) {
       if (
         playlistRequests.get(ep.id) !== request ||
-        !request.isCurrent(generation) ||
-        showId !== requestedShowId
+        !request.isCurrent(generation)
       )
         return;
       reportError(e, (m) => (error = m));
@@ -224,10 +264,7 @@
       return;
     }
     try {
-      // Resume where the listener left off (unless finished — then start over).
-      const resume =
-        !ep.completed && ep.resume_sec && ep.resume_sec > 5 ? ep.resume_sec : null;
-      await queueShowAt(ep, resume);
+      await queueShowAt(ep, resumePosition(ep));
     } catch (e) {
       reportError(e, (m) => (error = m));
     }
@@ -256,45 +293,42 @@
   }
 
   async function playTrack(ep: Episode, track: Track) {
-    if (!show || !canPlayExactTrack(ep.has_audio, track.start_sec)) return;
+    const start = effectiveStart(track.start_sec, track.manual_start_sec);
+    if (!show || !ep.has_audio || !start.known) return;
     if (player.current?.episode.id === ep.id) {
-      const activeTrack =
-        player.currentTrackIndex >= 0
-          ? player.tracks[player.currentTrackIndex]
-          : null;
-      if (activeTrack?.id === track.id) {
+      if (player.playingTrackId === track.id) {
         player.toggle();
         return;
       }
-      player.seekToTrack(track);
-      return;
+      // A queue of favourite songs stops at the end of its own song, so jumping past that
+      // would skip straight to the next favourite. Leave it for the whole show instead.
+      if (!player.songMode) {
+        player.seekToTrack(track);
+        return;
+      }
     }
-    await queueShowAt(ep, null, track.start_sec);
+    await queueShowAt(ep, null, start.sec);
   }
 
   async function favEpisode(ep: Episode) {
     try {
-      const fav = await api.toggleFavourite("episode", String(ep.id));
-      episodes = episodes.map((e) => (e.id === ep.id ? { ...e, favourite: fav } : e));
+      await toggleFavourite("episode", String(ep.id));
     } catch (e) {
       reportError(e, (m) => (error = m));
     }
   }
 
-  async function favTrack(ep: Episode, track: Track) {
+  async function favTrack(track: Track) {
     try {
-      const fav = await api.toggleFavourite("track", String(track.id));
-      // A song with no playlist time, starred while its episode plays, starts where the
-      // listener heard it.
-      const at = fav ? player.starStartFor(track) : null;
-      if (at !== null) await api.setTrackStart(track.id, at);
-      const cur = expanded[ep.id];
-      if (Array.isArray(cur)) {
-        expanded = {
-          ...expanded,
-          [ep.id]: cur.map((t) => (t.id === track.id ? { ...t, favourite: fav } : t)),
-        };
-      }
+      await player.toggleSongFavourite(track);
+    } catch (e) {
+      reportError(e, (m) => (error = m));
+    }
+  }
+
+  async function saveMoment() {
+    try {
+      await player.saveMoment();
     } catch (e) {
       reportError(e, (m) => (error = m));
     }
@@ -303,8 +337,7 @@
   async function favShow() {
     if (!show) return;
     try {
-      const fav = await api.toggleFavourite("show", show.id);
-      show = { ...show, favourite: fav };
+      await toggleFavourite("show", show.id);
     } catch (e) {
       reportError(e, (m) => (error = m));
     }
@@ -336,9 +369,19 @@
   }
 </script>
 
-<CatalogNav bind:reverse />
+{#snippet trackRow(ep: Episode, t: Track)}
+  <TrackRow
+    track={t}
+    current={player.current?.episode.id === ep.id && player.playingTrackId === t.id}
+    playing={player.playing}
+    playable={ep.has_audio}
+    onplay={() => playTrack(ep, t)}
+    onfavourite={() => favTrack(t)}
+    onshare={() => shareTrack(t, show?.name ?? "", ep.air_date, wfmuEpisodeUrl(ep.id, ep.show_id))}
+  />
+{/snippet}
 
-<BackButton />
+<CatalogNav bind:reverse />
 
 {#if error}
   <div class="error" role="alert">{error} <button class="ghost" aria-label="Dismiss error" onclick={() => (error = null)}>✕</button></div>
@@ -451,30 +494,33 @@
         {#if expanded[ep.id] === "loading"}
           <div id={`playlist-${ep.id}`} class="tracks muted" role="status">Loading playlist…</div>
         {:else if Array.isArray(expanded[ep.id])}
-          {@const tracks = tracksOf(ep)}
-          {#if tracks.length === 0}
-            <div id={`playlist-${ep.id}`} class="tracks muted">No playlist recorded for this episode.</div>
-          {:else}
-            <div id={`playlist-${ep.id}`} class="tracks">
-              {#each tracks as t (t.id)}
-                <TrackRow
-                  track={t}
-                  current={player.current?.episode.id === ep.id && player.tracks[player.currentTrackIndex]?.id === t.id}
-                  playing={player.playing}
-                  playable={ep.has_audio}
-                  onplay={() => playTrack(ep, t)}
-                  onfavourite={() => favTrack(ep, t)}
-                  onshare={() =>
-                    shareTrack(
-                      t,
-                      show?.name ?? "",
-                      ep.air_date,
-                      wfmuEpisodeUrl(ep.id),
-                    )}
-                />
+          {@const rows = tracksOf(ep)}
+          {@const songs = rows.filter((t) => !isOwnRow(t))}
+          {@const moments = rows.filter(isOwnRow)}
+          <div id={`playlist-${ep.id}`} class="tracks">
+            {#each songs as t (t.id)}
+              {@render trackRow(ep, t)}
+            {:else}
+              <p class="no-playlist">No playlist recorded for this episode.</p>
+            {/each}
+            {#if moments.length}
+              <h2 class="moments-head">Your saved moments</h2>
+              {#each moments as t (t.id)}
+                {@render trackRow(ep, t)}
               {/each}
-            </div>
-          {/if}
+            {/if}
+            {#if ep.has_audio && !songs.some((t) => t.start_sec !== null)}
+              {#if player.canSaveMoment && player.current?.episode.id === ep.id}
+                <button class="ghost save-moment" onclick={saveMoment}>
+                  <Icon name="star" /> Save this moment ({fmtTime(player.showTime)})
+                </button>
+              {:else}
+                <p class="moment-hint">
+                  Play this episode to save moments of it: they go to your favourite songs.
+                </p>
+              {/if}
+            {/if}
+          </div>
         {/if}
       </div>
     {/each}
@@ -712,6 +758,26 @@
     padding: 6px 0 8px;
     min-width: 0;
     max-width: 100%;
+  }
+
+  .no-playlist,
+  .moment-hint {
+    margin: 4px 6px;
+    color: var(--c-dim);
+    font-size: 13px;
+  }
+  .moments-head {
+    margin: 10px 6px 4px;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--c-accent);
+  }
+  .save-moment {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 6px;
+    font-variant-numeric: tabular-nums;
   }
 
   @media (max-width: 760px) {

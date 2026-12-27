@@ -249,7 +249,10 @@ mod tests {
         let body = r#"{"recordings":[{"id":"x","score":100,"title":"Song","length":200000,
             "artist-credit":[{"name":"A","joinphrase":" & "},{"name":"B","joinphrase":""}]}]}"#;
         assert_eq!(pick(body, "B", "Song").unwrap().unwrap().length_sec, 200);
-        assert_eq!(pick(body, "A & B", "Song").unwrap().unwrap().length_sec, 200);
+        assert_eq!(
+            pick(body, "A & B", "Song").unwrap().unwrap().length_sec,
+            200
+        );
     }
 
     #[test]

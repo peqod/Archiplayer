@@ -10,8 +10,10 @@
   import { LatestRequest } from "$lib/request-gate";
   import { isOfflineError } from "$lib/errors";
   import { reportError } from "$lib/toaster.svelte";
+  import { onLibraryChange, toggleFavourite } from "$lib/library-events";
   import { shareShow } from "$lib/share";
-  import { hasExactTrackTimestamp } from "$lib/track-playback";
+  import { openShow } from "$lib/show-link";
+  import { songLabel } from "$lib/track-playback";
 
   let shows = $state<Show[]>([]);
   let loading = $state(true);
@@ -66,6 +68,15 @@
 
     return () => catalogRequests.invalidate(generation);
   });
+
+  onMount(() =>
+    onLibraryChange((change) => {
+      if (change.type !== "favourite" || change.kind !== "show") return;
+      shows = shows.map((s) =>
+        s.id === change.refId ? { ...s, favourite: change.favourite } : s,
+      );
+    }),
+  );
 
   const letters = $derived.by(() => {
     const set = new Set<string>();
@@ -197,8 +208,7 @@
     e.preventDefault();
     e.stopPropagation();
     try {
-      const fav = await api.toggleFavourite("show", show.id);
-      shows = shows.map((s) => (s.id === show.id ? { ...s, favourite: fav } : s));
+      await toggleFavourite("show", show.id);
     } catch (err) {
       reportError(err, (m) => (error = m));
     }
@@ -210,21 +220,25 @@
     shareShow(show);
   }
 
-  async function playTrackHit(hit: TrackHit) {
-    if (!hasExactTrackTimestamp(hit.track.start_sec)) return;
+  // A song with a time plays from there. One without has no place to start, so its row
+  // opens the playlist it is in instead.
+  async function openTrackHit(hit: TrackHit) {
+    const { id, episode_id: episodeId, start_sec: startSec } = hit.track;
     try {
-      const detail = await api.getShow(hit.show_id);
-      const ep = detail.episodes.find((e) => e.id === hit.track.episode_id);
-      if (!ep || !ep.has_audio) {
+      if (startSec === null) {
+        await openShow(hit.show_id, { episodeId, trackId: id });
+        return;
+      }
+      const { episode } = await api.getEpisode(episodeId);
+      if (!episode.has_audio) {
         error = "That episode has no audio archive.";
         return;
       }
-      await player.playEpisode(ep, hit.show_name, null, hit.track.start_sec);
+      await player.playEpisode(episode, hit.show_name, null, startSec);
     } catch (err) {
       reportError(err, (m) => (error = m));
     }
   }
-
 </script>
 
 <div class="head">
@@ -311,20 +325,17 @@
     {#each trackHits.slice(0, 50) as hit}
       <button
         class="trackhit"
-        onclick={() => playTrackHit(hit)}
-        disabled={!hasExactTrackTimestamp(hit.track.start_sec)}
-        title={hasExactTrackTimestamp(hit.track.start_sec)
+        onclick={() => openTrackHit(hit)}
+        title={hit.track.start_sec !== null
           ? "Play episode at this song"
-          : "No timestamp available"}
-        aria-label={hasExactTrackTimestamp(hit.track.start_sec)
-          ? `Play ${hit.track.artist ?? "unknown artist"} — ${hit.track.title ?? "unknown song"}`
-          : `Exact-song playback unavailable for ${hit.track.artist ?? "unknown artist"} — ${hit.track.title ?? "unknown song"}: no timestamp`}
+          : "Open the playlist of this song"}
+        aria-label={`${hit.track.start_sec !== null ? "Play" : "Open the playlist of"} ${songLabel(hit.track, ", ")}`}
       >
         <span class="t-artist ellipsis">{hit.track.artist ?? "?"}</span>
         <span class="t-title ellipsis">{hit.track.title ?? "?"}</span>
         <span class="t-meta ellipsis">
           {hit.show_name} · {hit.air_date ?? ""}
-          {#if !hasExactTrackTimestamp(hit.track.start_sec)} · No timestamp{/if}
+          {#if hit.track.start_sec === null} · No time, opens the playlist{/if}
         </span>
       </button>
     {/each}

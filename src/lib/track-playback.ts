@@ -1,12 +1,34 @@
-export function hasExactTrackTimestamp(startSec: number | null): startSec is number {
-  return startSec !== null;
+import type { Track } from "./api";
+import type { LibraryChange } from "./library-events";
+
+/**
+ * A row the listener added rather than WFMU: a saved moment, or a favourite whose song
+ * left the playlist. It is no part of the playlist, so it never decides which song is on
+ * or where a song ends.
+ */
+export function isOwnRow(track: { source_id?: string | null }): boolean {
+  return track.source_id?.startsWith("user:") ?? false;
 }
 
-export function canPlayExactTrack(
-  episodeHasAudio: boolean,
-  startSec: number | null,
-): boolean {
-  return episodeHasAudio && hasExactTrackTimestamp(startSec);
+/** What to call a song. Only an unnamed moment has neither an artist nor a title. */
+export function songLabel(
+  song: { artist: string | null; title: string | null },
+  separator: string,
+): string {
+  if (song.artist === null && song.title === null) return "Saved moment";
+  return `${song.artist ?? "?"}${separator}${song.title ?? "?"}`;
+}
+
+/**
+ * Audio position to resume an episode at, or null to start it fresh: a finished episode
+ * starts over, and so does one that was barely begun.
+ */
+export function resumePosition(episode: {
+  completed: boolean;
+  resume_sec: number | null;
+}): number | null {
+  const at = episode.resume_sec;
+  return !episode.completed && at !== null && at > 5 ? at : null;
 }
 
 /**
@@ -52,6 +74,107 @@ export function segmentEndSec(
     if (end === null || at < end) end = at;
   }
   return end;
+}
+
+interface TimedRow {
+  start_sec: number | null;
+  manual_start_sec?: number | null;
+  source_id?: string | null;
+}
+
+/** A seek can land a hair before its target; this much early still counts as there. */
+const CLOCK_SLACK_SEC = 0.5;
+
+/**
+ * The song that is on at `showTime`: the latest playlist timecode reached, whatever order
+ * the rows are in. DJs do enter rows out of order, and give two songs one time (the last
+ * of those wins). -1 before the first timecode and in a playlist without times.
+ */
+export function trackIndexAt(tracks: TimedRow[], showTime: number): number {
+  let found = -1;
+  let foundAt = -Infinity;
+  tracks.forEach((track, index) => {
+    const at = track.start_sec;
+    if (at === null || isOwnRow(track) || at > showTime + CLOCK_SLACK_SEC) return;
+    if (at >= foundAt) {
+      found = index;
+      foundAt = at;
+    }
+  });
+  return found;
+}
+
+/**
+ * Where a row sits in the show, for the scrubber marks and the previous and next buttons:
+ * the timecode, else the listener's own start. On the listener's own rows their start wins.
+ */
+function markSec(track: TimedRow): number | null {
+  const manual = track.manual_start_sec ?? null;
+  return isOwnRow(track) ? (manual ?? track.start_sec) : (track.start_sec ?? manual);
+}
+
+/** The next mark after `showTime`, or null when there is none. */
+export function nextMarkSec(tracks: TimedRow[], showTime: number): number | null {
+  let next: number | null = null;
+  for (const track of tracks) {
+    const at = markSec(track);
+    if (at === null || at <= showTime + CLOCK_SLACK_SEC) continue;
+    if (next === null || at < next) next = at;
+  }
+  return next;
+}
+
+/** Going back restarts a song that has played for longer than this. */
+const RESTART_AFTER_SEC = 3;
+
+/**
+ * Where "previous" goes from `showTime`: the start of what is on, or the mark before it
+ * when that start was only just passed. 0 when there is no mark behind.
+ */
+export function prevMarkSec(tracks: TimedRow[], showTime: number): number {
+  const behind = tracks
+    .map(markSec)
+    .filter((at): at is number => at !== null && at <= showTime + CLOCK_SLACK_SEC);
+  if (!behind.length) return 0;
+  const current = Math.max(...behind);
+  if (showTime - current > RESTART_AFTER_SEC) return current;
+  const before = behind.filter((at) => at < current);
+  return before.length ? Math.max(...before) : current;
+}
+
+/**
+ * `tracks` of episode `episodeId` after a library change. Returns the same array when the
+ * change is about something else, so a caller can tell whether to redraw.
+ */
+export function applyToTracks(
+  tracks: Track[],
+  episodeId: number,
+  change: LibraryChange,
+): Track[] {
+  if (change.type === "moment") {
+    if (change.track.episode_id !== episodeId) return tracks;
+    // Saved now, or named just now.
+    return tracks.some((t) => t.id === change.track.id)
+      ? tracks.map((t) => (t.id === change.track.id ? change.track : t))
+      : [...tracks, change.track];
+  }
+  if (change.type === "favourite" && change.kind !== "track") return tracks;
+  const id = change.type === "favourite" ? Number(change.refId) : change.trackId;
+  const row = tracks.find((t) => t.id === id);
+  if (!row) return tracks;
+  // The star is all that holds one of the listener's own rows in place.
+  if (change.type === "favourite" && !change.favourite && isOwnRow(row)) {
+    return tracks.filter((t) => t.id !== id);
+  }
+  const next: Track =
+    change.type === "favourite"
+      ? { ...row, favourite: change.favourite }
+      : {
+          ...row,
+          ...(change.startSec !== undefined ? { manual_start_sec: change.startSec } : {}),
+          ...(change.endSec !== undefined ? { manual_end_sec: change.endSec } : {}),
+        };
+  return tracks.map((t) => (t.id === id ? next : t));
 }
 
 /** Slack after a looked-up length, for a slow fade-in or a DJ's late cue. */
@@ -110,21 +233,22 @@ export function parseClock(text: string): number | null {
 }
 
 /**
- * Audio-time seconds of the playlist entries that carry a timecode, deduped, sorted,
- * and clamped to the episode. Playlist `start_sec` is show-relative, so the audio
- * position is `start_sec + offset` — the same translation playback seeking uses.
- * Empty when nothing is timecoded or the duration is not known yet.
+ * Audio-time seconds of the rows that have a place in the show, deduped, sorted, and
+ * clamped to the episode. Those places are show-relative, so the audio position is
+ * `start + offset`, the same translation playback seeking uses. Empty when no row has
+ * one or the duration is not known yet.
  */
 export function trackMarkSeconds(
-  tracks: { start_sec: number | null }[],
+  tracks: TimedRow[],
   offset: number,
   duration: number,
 ): number[] {
   if (!Number.isFinite(duration) || duration <= 0) return [];
   const seen = new Set<number>();
   for (const track of tracks) {
-    if (!hasExactTrackTimestamp(track.start_sec)) continue;
-    const at = track.start_sec + offset;
+    const mark = markSec(track);
+    if (mark === null) continue;
+    const at = mark + offset;
     if (at < 0 || at > duration) continue;
     seen.add(at);
   }

@@ -2,6 +2,8 @@ pub mod commands;
 pub mod db;
 pub mod downloads;
 pub mod musicbrainz;
+#[cfg(test)]
+mod test_rng;
 pub mod wfmu;
 
 use std::{
@@ -74,6 +76,7 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             let database = db::Db::open(&data_dir.join("library.db"))?;
+            database.fail_interrupted_downloads()?;
             // Re-grant asset access to a persisted custom download folder. Tauri does not
             // persist the dialog's runtime scope grant across restarts, so without this,
             // downloads saved outside $APPDATA/downloads stop playing after a relaunch.
@@ -98,6 +101,9 @@ pub fn run() {
             commands::get_live_status,
             commands::get_live_page,
             commands::resolve_audio,
+            commands::get_episode,
+            commands::save_moment,
+            commands::name_moment,
             commands::toggle_favourite,
             commands::list_favourites,
             commands::search,
